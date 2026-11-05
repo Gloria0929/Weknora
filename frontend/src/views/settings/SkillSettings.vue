@@ -410,6 +410,7 @@ import {
   type SkillCatalogRegisterResult,
 } from '@/api/skill'
 import { useSkillInstallerModel } from '@/composables/useSkillInstallerModel'
+import { useAssistantDataChange } from '@/utils/assistantDataChange'
 import { installOutdated, installUpgradable, servedPreviousText, upgradeVersions } from '@/utils/skillUpgrade'
 import {
   HOST_SKILL_TARGET_ID,
@@ -1370,6 +1371,7 @@ onMounted(() => {
   hasToolboxToolbar.value = typeof document !== 'undefined' && !!document.getElementById('toolbox-toolbar')
   load()
 })
+useAssistantDataChange(() => { void loadCatalog(true) }, { areas: ['skill'] })
 
 defineExpose({ openAdd })
 onUnmounted(() => {

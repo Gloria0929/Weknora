@@ -824,6 +824,7 @@ import {
 } from "./sessionSidebarSourceFilter";
 import { logout as logoutApi, updateMyPreferences } from "@/api/auth";
 import { useMenuStore } from "@/stores/menu";
+import { useAssistantStore } from "@/stores/assistant";
 import { useSessionActivityStore } from "@/stores/sessionActivity";
 import { useAuthStore } from "@/stores/auth";
 import { useDeploymentCapabilitiesStore } from "@/stores/deploymentCapabilities";
@@ -1035,6 +1036,8 @@ watch(
   { immediate: true },
 );
 const commandPaletteStore = useCommandPaletteStore();
+const assistantStore = useAssistantStore();
+const assistantName = computed(() => assistantStore.displayName || t('assistant.title'));
 
 // Platform-aware label for the ⌘K hint. navigator.platform is deprecated but
 // the alternatives (userAgentData.platform) aren't universally available yet;

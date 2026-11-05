@@ -290,32 +290,16 @@ const sharedAgentKbList = ref<
 
 // 当智能体改变时，模型、可@知识库列表均跟随新智能体配置；网络搜索由用户主动开启
 // 知识库：用新智能体配置的列表替换当前选中，使已选与可@列表一致（含共享智能体）
-watch(
-  [selectedAgentId, agentKnowledgeBases, agentKBSelectionMode],
-  ([newAgentId, newAgentKbs, newKbMode], [oldAgentId]) => {
-    if (settingsStore._isApplyingSessionState) return;
-    if (newAgentId !== oldAgentId && oldAgentId !== undefined) {
-      if (newKbMode === "none") {
-        settingsStore.selectKnowledgeBases([]);
-      } else {
-        settingsStore.selectKnowledgeBases(
-          newAgentKbs && newAgentKbs.length > 0 ? [...newAgentKbs] : [],
-        );
-      }
-      // 若 @ 面板已打开，刷新可@列表以立即反映新智能体的知识库范围
-      if (showMention.value) {
-        loadMentionItems(mentionQuery.value, true);
-      }
-      // Clear images when switching to an agent that doesn't support image upload
-      if (
-        !isImageUploadEnabledByAgent.value &&
-        uploadedImages.value.length > 0
-      ) {
-        uploadedImages.value.forEach((img) => URL.revokeObjectURL(img.preview));
-        uploadedImages.value = [];
-      }
+watch([selectedAgentId, agentKnowledgeBases, agentKBSelectionMode], ([newAgentId, newAgentKbs, newKbMode], [oldAgentId]) => {
+  if (settingsStore._isApplyingSessionState) return;
+  if (newAgentId !== oldAgentId && oldAgentId !== undefined && !props.embeddedMode) {
+    if (newKbMode === 'none') {
+      settingsStore.selectKnowledgeBases([]);
+    } else {
+      settingsStore.selectKnowledgeBases(newAgentKbs && newAgentKbs.length > 0 ? [...newAgentKbs] : []);
     }
-  },
+  }
+},
   { immediate: true },
 );
 
@@ -372,7 +356,9 @@ const isKnowledgeBaseDisabledByAgent = computed(() => {
   return agentKBSelectionMode.value === "none";
 });
 const isMentionDisabled = computed(() => {
-  if (props.codingMode) return true;
+  // Coding threads and the embedded assistant both pin the scope, so
+  // @-mentions must not edit the main chat's selection.
+  if (props.codingMode || props.embeddedMode) return true;
   if (settingsStore.isAgentStreamMode && isKnowledgeBaseDisabledByAgent.value) {
     return (
       agentMCPSelectionMode.value === "none" &&
@@ -447,11 +433,9 @@ const isSkillAllowedByAgent = (skillName: string) => {
 };
 
 // 切换智能体时清理不允许的 MCP / Skill @mention
-watch(
-  [selectedAgentId, agentMCPSelectionMode, agentSkillsSelectionMode],
-  ([newAgentId], [oldAgentId]) => {
-    if (settingsStore._isApplyingSessionState) return;
-    if (newAgentId === oldAgentId || oldAgentId === undefined) return;
+watch([selectedAgentId, agentMCPSelectionMode, agentSkillsSelectionMode], ([newAgentId], [oldAgentId]) => {
+  if (props.embeddedMode || settingsStore._isApplyingSessionState) return;
+  if (newAgentId === oldAgentId || oldAgentId === undefined) return;
 
     const mcpMode = agentMCPSelectionMode.value;
     if (mcpMode === "none") {
@@ -629,6 +613,19 @@ const props = defineProps({
   codingMode: {
     type: Boolean,
     default: false,
+  },
+  // Embedded only: the host owns the model choice (v-model:model-id) so the
+  // main chat's pick is neither read nor overwritten. '' follows
+  // defaultModelId.
+  modelId: {
+    type: String,
+    default: ''
+  },
+  // Embedded only: the model used while modelId is empty, normally the open
+  // knowledge base's chat model. Falls back to the first available model.
+  defaultModelId: {
+    type: String,
+    default: ''
   },
   queuedSteers: {
     type: Array as PropType<SteerQueueItem[]>,
@@ -1181,7 +1178,7 @@ const loadChatModels = async (force = false) => {
   modelsLoading.value = true;
   try {
     await chatResources.ensureChatModels(force);
-    ensureModelSelection();
+    if (!props.embeddedMode) ensureModelSelection();
   } catch (error) {
     console.error("Failed to load chat models:", error);
     chatResources.invalidate("models");
@@ -1216,7 +1213,7 @@ watch(
     agentModelId,
   ],
   ([, sourceTenantId, newModelId]) => {
-    if (!newModelId || newModelId.trim() === "") return;
+    if (props.embeddedMode || !newModelId || newModelId.trim() === '') return;
 
     const lastPick = readLastChatModelID();
     const isSharedAgent = !!sourceTenantId;
@@ -1262,9 +1259,14 @@ const handleModelChange = (
     selectedModelId.value = "";
     return;
   }
-  if (val === "__add_model__") {
-    selectedModelId.value = readLastChatModelID();
+  if (val === '__add_model__') {
+    if (!props.embeddedMode) selectedModelId.value = readLastChatModelID();
     handleGoToConversationModels();
+    return;
+  }
+  if (props.embeddedMode) {
+    emit('update:modelId', val === EMBEDDED_AUTO_MODEL ? '' : val);
+    showModelSelector.value = false;
     return;
   }
 
@@ -1290,18 +1292,29 @@ const selectedModel = computed(() => {
   );
 });
 
-const reasoningLevels = computed(() =>
-  supportedLevels(selectedModel.value?.capabilities),
-);
-const agentReasoningLevel = computed(() =>
-  clampLevel(
-    levelFromLegacy(
-      currentAgentConfig.value?.thinking,
-      currentAgentConfig.value?.reasoning_effort,
-    ),
-    reasoningLevels.value,
-  ),
-);
+// What the composer shows and sends. Embedded, an empty or no longer
+// available pick follows the default, which is resolved to a concrete model
+// here so the label always names the model that will answer.
+const EMBEDDED_AUTO_MODEL = '__auto__';
+const embeddedPickedModel = computed(() => props.modelId
+  ? availableModels.value.find(model => model.id === props.modelId) : undefined);
+const embeddedDefaultModel = computed(() =>
+  availableModels.value.find(model => model.id === props.defaultModelId) || availableModels.value[0]);
+const followsDefaultModel = computed(() => props.embeddedMode && !embeddedPickedModel.value);
+const composerModel = computed(() => {
+  if (!props.embeddedMode) return selectedModel.value;
+  return embeddedPickedModel.value || embeddedDefaultModel.value;
+});
+const composerModelId = computed(() => {
+  if (!props.embeddedMode) return selectedModelId.value;
+  return composerModel.value?.id || '';
+});
+
+const reasoningLevels = computed(() => supportedLevels(selectedModel.value?.capabilities));
+const agentReasoningLevel = computed(() => clampLevel(
+  levelFromLegacy(currentAgentConfig.value?.thinking, currentAgentConfig.value?.reasoning_effort),
+  reasoningLevels.value,
+));
 // Show the effective level while leaving the request unset until the user
 // chooses a different level. Selecting the agent's level restores inheritance.
 const displayedReasoningLevel = computed(
@@ -1337,13 +1350,19 @@ watch(
 
 // 模型展示名：本空间列表中有则用名称；若为共享智能体且其 model_id 不在本空间列表中则显示“共享智能体配置的模型”
 const selectedModelDisplayName = computed(() => {
-  if (selectedModel.value) return modelDisplayName(selectedModel.value);
-  if (!selectedModelId.value) return t("input.notConfigured");
+  if (composerModel.value) return modelDisplayName(composerModel.value);
+  if (!selectedModelId.value || props.embeddedMode) return t('input.notConfigured');
   const isSharedAgent = !!settingsStore.selectedAgentSourceTenantId;
   const modelFromAgent =
     agentModelId.value && agentModelId.value === selectedModelId.value;
   if (isSharedAgent && modelFromAgent) return t("input.sharedAgentModelLabel");
   return t("input.notConfigured");
+});
+
+const modelTriggerTooltip = computed(() => {
+  if (isModelLockedByAgent.value) return t('input.modelLockedByAgent');
+  if (followsDefaultModel.value) return t('input.modelAutoHint');
+  return '';
 });
 
 const modelDisplayName = (model: ModelConfig) => {
@@ -1363,19 +1382,17 @@ const contextWindowTitle = (tokens?: number) => {
 };
 
 const selectedModelContextLabel = computed(() => {
-  if (!selectedModel.value) return "";
-  return formatContextWindow(selectedModel.value.parameters?.context_window);
+  if (!composerModel.value) return '';
+  return formatContextWindow(composerModel.value.parameters?.context_window);
 });
 
 const selectedModelContextIsDefault = computed(() => {
-  return isDefaultContextWindow(
-    selectedModel.value?.parameters?.context_window,
-  );
+  return isDefaultContextWindow(composerModel.value?.parameters?.context_window);
 });
 
 const selectedModelContextTitle = computed(() => {
-  if (!selectedModel.value) return "";
-  return contextWindowTitle(selectedModel.value.parameters?.context_window);
+  if (!composerModel.value) return '';
+  return contextWindowTitle(composerModel.value.parameters?.context_window);
 });
 
 const updateModelDropdownPosition = () => {
@@ -2224,8 +2241,11 @@ let scrollHandler: (() => void) | null = null;
 
 onMounted(() => {
   if (props.autoFocus) void focusInput();
-  // Embed 渠道由宿主注入 agent/KB，勿拉取需 JWT 的平台资源
-  if (props.embeddedMode) return;
+  // 嵌入时 agent/KB 由宿主注入，只需模型列表供宿主选择
+  if (props.embeddedMode) {
+    void loadChatModels();
+    return;
+  }
 
   browserConnection.watchStatus();
 
@@ -2325,18 +2345,12 @@ onUnmounted(() => {
 });
 
 // 监听路由变化
-watch(
-  () => route.params.kbId,
-  (newKbId) => {
-    if (
-      newKbId &&
-      typeof newKbId === "string" &&
-      !selectedKbIds.value.includes(newKbId)
-    ) {
-      settingsStore.addKnowledgeBase(newKbId);
-    }
-  },
-);
+watch(() => route.params.kbId, (newKbId) => {
+  if (props.embeddedMode) return;
+  if (newKbId && typeof newKbId === 'string' && !selectedKbIds.value.includes(newKbId)) {
+    settingsStore.addKnowledgeBase(newKbId);
+  }
+});
 
 // 模型 / 联网搜索列表由设置页在写操作后直接写回 chatResources
 // （replaceModels / ensureWebSearchProviders(true)），这里读的是同一份快照，
@@ -2361,18 +2375,11 @@ watch(
 );
 
 const emit = defineEmits<{
-  (
-    e: "send-msg",
-    query: string,
-    modelId: string,
-    mentionedItems: MentionRequestItem[],
-    imageFiles: File[],
-    attachmentFiles: AttachmentFile[],
-    options: SendMessageOptions,
-  ): void;
-  (e: "stop-generation"): void;
-  (e: "stop-confirmed"): void;
-  (e: "stop-failed"): void;
+  (e: 'send-msg', query: string, modelId: string, mentionedItems: MentionRequestItem[], imageFiles: File[], attachmentFiles: AttachmentFile[], options: SendMessageOptions): void;
+  (e: 'update:modelId', modelId: string): void;
+  (e: 'stop-generation'): void;
+  (e: 'stop-confirmed'): void;
+  (e: 'stop-failed'): void;
   // Running input defaults to after; the explicit shortcut/action steers.
   // Empty input while replying shows Stop; typed text also shows Send.
   (
@@ -2419,19 +2426,18 @@ const createSession = async (
       MessagePlugin.warning(t("input.messages.steerHasAttachments"));
       return;
     }
-    const steerMentions: MentionRequestItem[] = allSelectedItems.value.map(
-      (item) => ({
-        id: item.id,
-        name: item.name,
-        type: item.type,
-        kb_type: item.type === "kb" ? item.kbType || "document" : undefined,
-        kb_id: item.kbId,
-        kb_name: item.kbName,
-        service_id: item.serviceId,
-        skill_name: item.skillName,
-      }),
-    );
-    emit("steer-msg", val.trim(), steerMentions, delivery);
+    // Embedded scope belongs to the host, including queued and injected turns.
+    const steerMentions: MentionRequestItem[] = (props.embeddedMode ? [] : allSelectedItems.value).map(item => ({
+      id: item.id,
+      name: item.name,
+      type: item.type,
+      kb_type: item.type === 'kb' ? (item.kbType || 'document') : undefined,
+      kb_id: item.kbId,
+      kb_name: item.kbName,
+      service_id: item.serviceId,
+      skill_name: item.skillName,
+    }));
+    emit('steer-msg', val.trim(), steerMentions, delivery);
     clearvalue();
     void focusInput();
     return;
@@ -2458,9 +2464,10 @@ const createSession = async (
     return;
   }
 
-  // Embed 渠道由后端绑定 agent/KB，勿走平台侧 agent 列表与就绪校验
+  // 嵌入时 agent/KB 由宿主注入，勿走平台侧 agent 列表与就绪校验。
+  // 模型只用宿主的选择，不能把主对话里选的模型带进来。
   if (props.embeddedMode) {
-    emit("send-msg", val, selectedModelId.value || "", [], [], [], options);
+    emit('send-msg', val, composerModelId.value, [], [], [], options);
     clearvalue();
     void focusInput();
     return;
@@ -3158,13 +3165,18 @@ const handleStop = async () => {
 };
 
 onBeforeRouteUpdate((to, from, next) => {
-  clearvalue();
-  clearPendingUploads();
-  next();
-});
+  // The route belongs to the page behind an embedded assistant. Its draft
+  // and uploads belong to the assistant session, which the host manages.
+  if (!props.embeddedMode) {
+    clearvalue()
+    clearPendingUploads()
+  }
+  next()
+})
 
 defineExpose({
   focusInput,
+  getComposerModelId: () => composerModelId.value,
   triggerSend(text: string, options: SendMessageOptions = {}) {
     if (!text.trim()) return;
     query.value = text;
@@ -3295,11 +3307,13 @@ defineExpose({
 
       <!-- 选中的知识库和文件标签（显示在输入框内顶部） -->
       <div
-        v-if="!codingMode && allSelectedItems.length > 0"
+        v-if="$slots.chips || (!codingMode && !embeddedMode && allSelectedItems.length > 0)"
+      >
+        <slot name="chips" />
         class="selected-tags-inline"
       >
         <span
-          v-for="item in allSelectedItems"
+          v-for="item in (codingMode || embeddedMode ? [] : allSelectedItems)"
           :key="`${item.type}:${item.id}`"
           class="mention-chip"
           :class="[
@@ -3364,7 +3378,9 @@ defineExpose({
       <!-- 控制栏按文档流排列，换行时自动撑开容器 -->
       <div class="control-bar" :class="{ 'is-embedded': embeddedMode }">
         <!-- 左侧控制按钮 -->
-        <div class="control-left" v-if="!embeddedMode">
+        <div class="control-left">
+          <!-- 嵌入时宿主已定好 agent/KB，只保留模型选择 -->
+          <template v-if="!embeddedMode">
           <!-- Agent 模式切换按钮 -->
           <div
             ref="agentModeButtonRef"
@@ -3607,6 +3623,11 @@ defineExpose({
               >
             </div>
           </t-tooltip>
+          <slot name="background-work" />
+          </template>
+          <slot v-if="embeddedMode" name="background-work" />
+
+          <slot name="controls" />
 
           <!-- @ 知识库/文件选择按钮 -->
           <t-tooltip
@@ -3675,26 +3696,17 @@ defineExpose({
           </t-tooltip>
 
           <!-- 模型显示 -->
-          <t-tooltip
-            :content="
-              isModelLockedByAgent ? $t('input.modelLockedByAgent') : ''
-            "
-            :disabled="!isModelLockedByAgent"
-          >
-            <div
-              class="model-display"
-              :class="{ 'agent-controlled': isModelLockedByAgent }"
-            >
-              <div
-                ref="modelButtonRef"
-                class="model-selector-trigger"
-                @click.stop="toggleModelSelector"
-              >
+          <t-tooltip :content="modelTriggerTooltip" :disabled="!modelTriggerTooltip">
+            <div class="model-display" :class="{ 'agent-controlled': isModelLockedByAgent }">
+              <div ref="modelButtonRef" class="model-selector-trigger" @click.stop="toggleModelSelector">
                 <span class="model-selector-name">
                   {{ selectedModelDisplayName }}
                 </span>
+                <span v-if="followsDefaultModel && composerModel" class="model-selector-default">
+                  {{ $t('input.modelAuto') }}
+                </span>
                 <span
-                  v-if="selectedModelContextLabel"
+                  v-else-if="selectedModelContextLabel"
                   class="model-selector-ctx"
                   :class="{ 'is-default': selectedModelContextIsDefault }"
                   :title="selectedModelContextTitle"
@@ -3713,23 +3725,12 @@ defineExpose({
               </div>
             </div>
           </t-tooltip>
-          <t-popup
-            v-if="reasoningLevels.length > 0"
-            v-model:visible="showReasoningSelector"
-            trigger="click"
-            placement="top-right"
-            :disabled="composerLocked"
-            :overlay-inner-style="{
-              padding: '4px',
-              borderRadius: 'var(--app-radius-lg)',
-            }"
-            @visible-change="handleReasoningVisibleChange"
-          >
-            <button
-              type="button"
-              class="model-selector-trigger reasoning-effort-trigger"
-              :disabled="composerLocked"
-              :class="{ disabled: composerLocked }"
+          <t-popup v-if="!embeddedMode && reasoningLevels.length > 0" v-model:visible="showReasoningSelector"
+            trigger="click" placement="top-right" :disabled="composerLocked"
+            :overlay-inner-style="{ padding: '4px', borderRadius: 'var(--app-radius-lg)' }"
+            @visible-change="handleReasoningVisibleChange">
+            <button type="button" class="model-selector-trigger reasoning-effort-trigger"
+              :disabled="composerLocked" :class="{ disabled: composerLocked }"
               :aria-label="`${$t('modelSettings.debug.reasoningEffort')}: ${$t(levelLabelKey(displayedReasoningLevel))}`"
               :title="$t('modelSettings.debug.reasoningEffort')"
               aria-haspopup="menu"
@@ -3807,13 +3808,22 @@ defineExpose({
                 </button>
               </div>
               <div class="model-selector-content">
-                <div
-                  v-for="model in availableModels"
-                  :key="model.id"
-                  class="model-option"
-                  :class="{ selected: model.id === selectedModelId }"
-                  @click="handleModelChange(model.id || '')"
-                >
+                <div v-if="embeddedMode && embeddedDefaultModel" class="model-option"
+                  :class="{ selected: followsDefaultModel }"
+                  :title="$t('input.modelAutoHint')" @click="handleModelChange(EMBEDDED_AUTO_MODEL)">
+                  <div class="model-option-left">
+                    <div class="model-option-name-wrap">
+                      <span class="model-option-name">{{ $t('input.modelFollowDefault') }}</span>
+                      <span class="model-option-raw-name">{{ modelDisplayName(embeddedDefaultModel) }}</span>
+                    </div>
+                  </div>
+                  <span class="model-option-check">
+                    <t-icon v-if="followsDefaultModel" name="check" size="14px" />
+                  </span>
+                </div>
+                <div v-for="model in availableModels" :key="model.id" class="model-option"
+                  :class="{ selected: !followsDefaultModel && model.id === composerModelId }"
+                  @click="handleModelChange(model.id || '')">
                   <div class="model-option-left">
                     <div class="model-option-name-wrap">
                       <span class="model-option-name">{{
@@ -3841,11 +3851,7 @@ defineExpose({
                     }}</span
                   >
                   <span class="model-option-check">
-                    <t-icon
-                      v-if="model.id === selectedModelId"
-                      name="check"
-                      size="14px"
-                    />
+                    <t-icon v-if="model.id === composerModelId" name="check" size="14px" />
                   </span>
                 </div>
                 <div
@@ -4285,6 +4291,22 @@ const getImgSrc = (url: string) => {
 
   &.is-embedded {
     justify-content: flex-end;
+    flex-wrap: nowrap;
+
+    .control-left {
+      flex-wrap: nowrap;
+    }
+
+    // Let long model names shrink before the fixed controls wrap or move.
+    .model-display {
+      flex-shrink: 1;
+      min-width: 0;
+    }
+
+    .model-selector-trigger {
+      min-width: 0;
+      max-width: 100%;
+    }
   }
 }
 
@@ -4849,6 +4871,13 @@ const getImgSrc = (url: string) => {
   &.is-default {
     opacity: 0.85;
   }
+}
+
+.model-selector-default {
+  flex-shrink: 0;
+  font-size: var(--app-text-xs);
+  color: var(--td-text-color-placeholder);
+  font-weight: 400;
 }
 
 .model-dropdown-arrow {

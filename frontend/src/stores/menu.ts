@@ -51,6 +51,12 @@ export const useMenuStore = defineStore("menuStore", () => {
       path: "agents",
       requiredCapability: "agents",
     },
+    {
+      title: "",
+      titleKey: "menu.automations",
+      icon: "automation",
+      path: "automations",
+    },
     { title: "", titleKey: "toolbox.title", icon: "toolbox", path: "toolbox" },
     {
       title: "",

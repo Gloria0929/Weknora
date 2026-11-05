@@ -749,6 +749,14 @@ func (c *CubeRemoteClient) Exec(
 			"cube returned an empty command result", nil,
 		)
 	}
+	if request.OnOutput != nil {
+		if sdkResult.Stdout != "" {
+			request.OnOutput("stdout", []byte(sdkResult.Stdout))
+		}
+		if sdkResult.Stderr != "" {
+			request.OnOutput("stderr", []byte(sdkResult.Stderr))
+		}
+	}
 	return &RemoteExecResult{
 		Stdout:   sdkResult.Stdout,
 		Stderr:   sdkResult.Stderr,
@@ -981,6 +989,19 @@ func (c *CubeRemoteClient) ListSnapshots(
 // isSDKNotFound spots the SDK's "resource missing" errors without having to
 // import its internal error types. Both explicit NotFoundError values and
 // textual "not found" mentions in wrapped errors are recognised.
+// isSDKArgumentError keeps malformed-request wording ("Query argument
+// username is required, but not found") out of the missing-path branch: a
+// bad argument must surface as an error, not as an empty workspace tree.
+func isSDKArgumentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "query argument") ||
+		strings.Contains(lower, "invalid argument") ||
+		strings.Contains(lower, "is required")
+}
+
 func isSDKNotFound(err error) bool {
 	if err == nil {
 		return false
@@ -1198,6 +1219,13 @@ func normalizeCubeError(op string, err error) error {
 			kind = RemoteErrorKindNotFound
 		}
 	}
+	// Cube's file List wraps a missing path as a plain error ("path not
+	// found" / "no such file"), not NotFoundError. A new session on a shared
+	// machine has no directory yet; listing it must stay NotFound so callers
+	// can treat the tree as empty instead of failing the turn.
+	if kind == RemoteErrorKindInternal && op == "ListDir" && isSDKNotFound(err) && !isSDKArgumentError(err) {
+		kind = RemoteErrorKindNotFound
+	}
 	kind = snapshotDeleteKind(op, kind, err.Error())
 	remoteErr := NewRemoteError(SandboxTypeCube, op, kind, err.Error(), err)
 	remoteErr.StatusCode = status
@@ -1327,6 +1355,20 @@ func (c *CubeRemoteClient) StartTTLRefresh(ctx context.Context, handle RemoteSan
 	startTerminalTTLRefresh(ctx, nil, ttl, func(rctx context.Context) error {
 		return sb.SetTimeout(rctx, ttl)
 	})
+}
+
+// KeepAlive moves the sandbox's idle timeout to ttl from now. Cube already
+// counts commands as activity; the explicit call keeps background work from
+// depending on which requests the control plane happens to count.
+func (c *CubeRemoteClient) KeepAlive(ctx context.Context, handle RemoteSandboxHandle, ttl time.Duration) error {
+	sb, err := cubeHandleSandbox("KeepAlive", handle)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		return nil
+	}
+	return sb.SetTimeout(ctx, ttl)
 }
 
 var (

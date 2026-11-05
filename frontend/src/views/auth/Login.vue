@@ -1164,6 +1164,8 @@ onBeforeUnmount(() => {
 @media (max-width: 960px) {
   .auth-page {
     flex-direction: column;
+    padding-top: 64px;
+    box-sizing: border-box;
   }
 
   /* 单列布局下工具栏回到正常流，成为页首一行，不再压在品牌面板上。 */

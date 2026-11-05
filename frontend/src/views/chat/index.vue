@@ -535,6 +535,7 @@ const props = defineProps({
   kbIds: { type: Array, default: () => [] },
   embeddedMode: { type: Boolean, default: false },
 });
+const emit = defineEmits(['update:modelId']);
 
 const usemenuStore = useMenuStore();
 const useSettingsStoreInstance = useSettingsStore();
@@ -596,7 +597,76 @@ const attachStreamDebugToMessage = (message) => {
 const route = useRoute();
 const router = useRouter();
 const session_id = ref(props.session_id || route.params.chatid);
+watch(session_id, () => childTabs.reset(), { flush: 'sync' });
 const currentSession = ref(null);
+const isAutomationSession = computed(() => currentSession.value?.kind === 'automation');
+const backgroundItems = ref([]);
+const viewingWorkId = ref('');
+const workOutputVisible = ref(false);
+const viewingWorkTitle = computed(() => {
+    const item = backgroundItems.value.find((row) => row.work_id === viewingWorkId.value);
+    return item?.title || viewingWorkId.value || '';
+});
+
+function replaceBackgroundItems(incoming) {
+    const merged = mergeBackgroundWork(backgroundItems.value, incoming);
+    const ids = new Set(incoming.map((item) => item.work_id));
+    const next = merged.filter((item) => ids.has(item.work_id));
+    if (
+        next.length === backgroundItems.value.length
+        && next.every((item, index) => item === backgroundItems.value[index])
+    ) {
+        return;
+    }
+    backgroundItems.value = next;
+}
+
+const backgroundPoller = createBackgroundWorkPoller({
+    sessionId: () => String(session_id.value || ''),
+    list: (id, signal) => listBackgroundWork(id, signal),
+    onUpdate: replaceBackgroundItems,
+});
+
+function startBackgroundWork() {
+    if (!session_id.value) {
+        backgroundItems.value = [];
+        return;
+    }
+    backgroundPoller.start();
+}
+
+async function refreshBackgroundWork() {
+    if (!session_id.value) return;
+    await backgroundPoller.refresh();
+}
+
+function openWorkOutput(workId) {
+    viewingWorkId.value = workId;
+    workOutputVisible.value = true;
+}
+
+async function onCancelWork(workId) {
+    const id = String(session_id.value || '');
+    if (!id || !workId) return;
+    try {
+        await cancelBackgroundWork(id, workId);
+    } catch {
+        // Refresh anyway so a rejected stop can leave the row running.
+    }
+    try {
+        if (String(session_id.value || '') === id) await refreshBackgroundWork();
+    } catch {
+        // Keep the last chip. A non-empty list is still on the 5s poller.
+    }
+}
+
+watch(session_id, (id) => {
+    backgroundPoller.stop();
+    backgroundItems.value = [];
+    viewingWorkId.value = '';
+    workOutputVisible.value = false;
+    if (id) backgroundPoller.start();
+});
 
 // 拉 session 详情，并按其 last_request_state 把输入栏状态恢复到当时的发起态。
 // 嵌入式（embeddedMode）由宿主页面注入 agent/KB，所以跳过整套恢复逻辑，
@@ -1062,6 +1132,16 @@ const currentAssistantMessageId = ref(""); // 当前正在生成的 assistant me
 // continue-stream always fails even though the answer is coming — recover by polling
 // instead of erroring. Web/api replies are left on the original error path.
 const isAttachingImStream = ref(false);
+
+// A session change drops the stack; continue-stream replay adds back the
+// cards that are still waiting. Clearing on every isReplying change hid a
+// card that replay had just restored.
+watch(session_id, () => {
+    clearComposerApproval();
+});
+watch(isReplying, (replying) => {
+    if (!replying) clearComposerApproval();
+});
 let recoverPollTimer = null;
 // True while polling to recover an in-flight IM reply we couldn't stream. Drives
 // the same "generating" typing indicator the normal reply path shows, so the wait
@@ -1416,10 +1496,16 @@ const onClickScrollToBottom = () => {
   scrollToBottom(true);
 };
 
-// Images and other rich Markdown content can grow after the SSE chunk that
-// introduced them. Follow those delayed height changes while the user remains
-// at the live edge; preserve position when they intentionally scroll upward.
-useStickyBottomOnResize(scrollContainer, userHasScrolledUp);
+let parentTabScrollTop = 0;
+watch(childTabs.activeId, (active, previous) => {
+    if (!previous && active) parentTabScrollTop = scrollContainer.value?.scrollTop || 0;
+    if (!active) nextTick(() => {
+        if (scrollContainer.value) {
+            scrollContainer.value.scrollTop = parentTabScrollTop;
+            scrollFollow.rememberPosition();
+        }
+    });
+});
 
 const debounce = (fn, delay) => {
   let timer;
@@ -1444,7 +1530,6 @@ const onChatScrollTop = () => {
   }
 };
 const debouncedScrollTop = debounce(onChatScrollTop, 500);
-let lastScrollTop = 0;
 const handleScroll = () => {
   const el = scrollContainer.value;
   if (el) {
@@ -2367,6 +2452,64 @@ const recoverIncompleteMessage = () => {
 };
 
 // Watch for stream errors and show message
+// Answering a suspended prompt resumes its run on the server; follow it on
+// the same assistant message. The resumed stream may not exist yet when the
+// answer returns, so attaching retries briefly.
+let attachingResumedRun = false;
+const resumeSuspendedRun = async (pendingId) => {
+    const sessionId = session_id.value;
+    const message = findLastMessage((m) => m.role === 'assistant' && (m.agentEventStream || []).some(
+        (e) => isPromptCard(e) && e.pending_id === pendingId,
+    ));
+    if (!message || !sessionId || isReplying.value) return;
+    const resumeId = persistedAssistantId(message);
+    prepareResumedMessage(message, pendingId);
+    isReplying.value = true;
+    currentAssistantMessageId.value = resumeId;
+    attachingResumedRun = true;
+    try {
+        for (let attempt = 0; attempt < 60; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            if (session_id.value !== sessionId) return;
+            await startStream({
+                session_id: sessionId,
+                query: resumeId,
+                method: 'GET',
+                url: '/api/v1/sessions/continue-stream',
+                resume_pending_id: pendingId,
+            });
+            if (!error.value) return;
+        }
+    } finally {
+        attachingResumedRun = false;
+    }
+    if (error.value && session_id.value === sessionId) {
+        MessagePlugin.error(error.value);
+        isReplying.value = false;
+        loading.value = false;
+        currentAssistantMessageId.value = '';
+    }
+};
+provide(resumeSuspendedRunKey, resumeSuspendedRun);
+
+// The assistant panel's conversation takes messages asked from the page (the
+// selection bubble, the editor toolbar) once its history is in.
+if (props.embeddedMode) {
+    watch([() => assistant.queuedMessage, historyLoading], ([message, pending]) => {
+        if (!message || pending) return;
+        assistant.takeQueuedMessage();
+        if (isReplying.value || loading.value) {
+            // Mid-reply it waits in the input box for the user to send.
+            inputFieldRef.value?.prefill?.(message.query);
+            return;
+        }
+        sendMsg(message.query, inputFieldRef.value?.getComposerModelId?.() || props.modelId);
+    }, { immediate: true });
+    watch(() => assistant.focusRequest, () => {
+        inputFieldRef.value?.focusInput?.();
+    });
+}
+
 watch(error, (newError) => {
   if (!newError) return;
   // A failed attach to an in-flight IM reply isn't a real error — the answer is
@@ -2528,6 +2671,8 @@ onUnmounted(() => {
     recoverPollTimer = null;
   }
 });
+// An embedded view outlives the page behind it: a route change must not stop
+// its stream or restore the main chat's defaults.
 onBeforeRouteLeave((to, from, next) => {
   clearData();
   // 离开聊天会话 → 还原"用户全局默认"，避免旧会话的请求态泄漏到新建对话。
@@ -2542,6 +2687,7 @@ onBeforeRouteUpdate((to, from, next) => {
 });
 </script>
 <style lang="less" scoped>
+@import '../../components/css/chat-scrollbar.less';
 .chat {
   // 水平方向不留 padding，让滚动条贴到内容区最右缘；
   // 消息列与输入列各自用 --chat-content-inset 做左右对称的留白（窄屏时才可见）。
@@ -2635,6 +2781,8 @@ onBeforeRouteUpdate((to, from, next) => {
     padding: 10px 14px;
   }
 }
+
+.chat-child-detail { flex: 1; min-height: 0; width: 100%; overflow: hidden; }
 
 .chat_thread {
   position: relative;
@@ -2743,6 +2891,14 @@ onBeforeRouteUpdate((to, from, next) => {
     content: "";
     flex: 0 0 var(--chat-composer-height, 0px);
   }
+}
+
+.host-approval-pop {
+    width: 100%;
+    max-width: 800px;
+    margin: 0 auto 8px;
+    padding: 0 16px;
+    box-sizing: border-box;
 }
 
 .chat_composer {
@@ -2871,6 +3027,19 @@ onBeforeRouteUpdate((to, from, next) => {
     box-sizing: border-box;
     overflow-x: clip;
   }
+}
+
+.automation-session-notice {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 16px 0;
+    color: var(--td-text-color-secondary);
+    font-size: var(--app-text-sm);
+    line-height: 1.6;
+
+    > .t-icon { flex-shrink: 0; }
 }
 
 .msg_list {
