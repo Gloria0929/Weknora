@@ -1826,6 +1826,7 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
     processStreamChunk,
     prepareForNewOutgoingMessage,
     prepareResumedMessage,
+    clearComposerApproval,
     markInFlightAssistantStopped,
   }
 }

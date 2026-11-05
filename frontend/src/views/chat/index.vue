@@ -419,6 +419,7 @@ import {
   watch,
   reactive,
   computed,
+  provide,
 } from "vue";
 import {
   useRoute,
@@ -477,7 +478,10 @@ import { useI18n } from "vue-i18n";
 import { useUIStore } from "@/stores/ui";
 import KnowledgeBaseEditorModal from "@/views/knowledge/KnowledgeBaseEditorModal.vue";
 import { useKnowledgeBaseCreationNavigation } from "@/hooks/useKnowledgeBaseCreationNavigation";
-import { useChatStreamHandler } from "@/composables/useChatStreamHandler";
+import {
+  useChatStreamHandler,
+  isPromptCard,
+} from "@/composables/useChatStreamHandler";
 import { useStickyBottomOnResize } from "@/composables/useStickyBottomOnResize";
 import { clearCitationChunkCache } from "@/utils/citationChunkCache";
 import ChatReferencesDrawer from "@/components/ChatReferencesDrawer.vue";
@@ -499,6 +503,8 @@ import {
 import { provideChatReferencesDrawer } from "@/composables/useChatReferencesDrawer";
 import { provideChatAttachmentPreviewDrawer } from "@/composables/useChatAttachmentPreviewDrawer";
 import { useSessionActivityStore } from "@/stores/sessionActivity";
+import { useAssistantStore } from "@/stores/assistant";
+import { resumeSuspendedRunKey } from "@/utils/suspendedRun";
 import { provideChatSandboxPanel } from "@/composables/useChatSandboxPanel";
 import { provideFileChanges } from "@/composables/useFileChanges";
 import SandboxSidePanel from "@/components/chat/SandboxSidePanel.vue";
@@ -522,6 +528,14 @@ import {
   markSessionArtifactDeleted,
 } from "@/utils/sessionArtifacts";
 import { isCollectingSkillArtifacts } from "@/utils/skillArtifacts";
+import {
+  createBackgroundWorkPoller,
+  mergeBackgroundWork,
+} from "@/utils/backgroundWork";
+import {
+  cancelBackgroundWork,
+  listBackgroundWork,
+} from "@/api/chat/background-work";
 const referencesDrawer = provideChatReferencesDrawer();
 provideChatAttachmentPreviewDrawer();
 const sandboxPanel = provideChatSandboxPanel();
@@ -597,7 +611,6 @@ const attachStreamDebugToMessage = (message) => {
 const route = useRoute();
 const router = useRouter();
 const session_id = ref(props.session_id || route.params.chatid);
-watch(session_id, () => childTabs.reset(), { flush: 'sync' });
 const currentSession = ref(null);
 const isAutomationSession = computed(() => currentSession.value?.kind === 'automation');
 const backgroundItems = ref([]);
@@ -1496,17 +1509,6 @@ const onClickScrollToBottom = () => {
   scrollToBottom(true);
 };
 
-let parentTabScrollTop = 0;
-watch(childTabs.activeId, (active, previous) => {
-    if (!previous && active) parentTabScrollTop = scrollContainer.value?.scrollTop || 0;
-    if (!active) nextTick(() => {
-        if (scrollContainer.value) {
-            scrollContainer.value.scrollTop = parentTabScrollTop;
-            scrollFollow.rememberPosition();
-        }
-    });
-});
-
 const debounce = (fn, delay) => {
   let timer;
   return (...args) => {
@@ -1514,6 +1516,7 @@ const debounce = (fn, delay) => {
     timer = setTimeout(() => fn(...args), delay);
   };
 };
+let lastScrollTop = 0;
 const onChatScrollTop = () => {
   if (scrollLock.value || historyLoadingMore.value || !hasMoreHistory.value)
     return;
@@ -1590,6 +1593,8 @@ const {
   handleMsgList,
   processStreamChunk,
   prepareForNewOutgoingMessage,
+  prepareResumedMessage,
+  clearComposerApproval,
   markInFlightAssistantStopped,
 } = useChatStreamHandler({
   messagesList,
@@ -2492,6 +2497,7 @@ const resumeSuspendedRun = async (pendingId) => {
 };
 provide(resumeSuspendedRunKey, resumeSuspendedRun);
 
+const assistant = useAssistantStore();
 // The assistant panel's conversation takes messages asked from the page (the
 // selection bubble, the editor toolbar) once its history is in.
 if (props.embeddedMode) {
