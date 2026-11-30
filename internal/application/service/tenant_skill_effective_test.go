@@ -311,6 +311,67 @@ func TestHostSkillsForRunNeedsFilesOnDisk(t *testing.T) {
 	require.Equal(t, "pdf", got[0].Name)
 }
 
+func cliSkillFixture(t *testing.T) *effectiveFixture {
+	t.Helper()
+	fx := newEffectiveFixture(t)
+	// This fork retains only the CLI sandbox surface.
+	return fx
+}
+
+func TestEffectiveTenantSkillsKeepsInstalledSkillsOnCLIConfigs(t *testing.T) {
+	got := cliSkillFixture(t).derive(context.Background())
+
+	require.ElementsMatch(t, []string{"ready-enabled", "second-ready"}, skillNames(got))
+	require.NotContains(t, skillNames(got), "agent-browser")
+}
+
+func TestEffectiveTenantSkillsOmitsTheBuiltinBrowserSkillWithoutADesktop(t *testing.T) {
+	got := newEffectiveFixture(t).derive(context.Background())
+
+	require.NotContains(t, skillNames(got), "agent-browser")
+}
+
+func TestEffectiveTenantSkillsDoesNotInventBrowserWithoutASkillImage(t *testing.T) {
+	fx := cliSkillFixture(t)
+	fx.configs.entity.Config.SkillImage = nil
+
+	require.Empty(t, skillNames(fx.derive(context.Background())))
+}
+
+func TestEffectiveTenantSkillsDoesNotInventBrowserWhenListingFails(t *testing.T) {
+	fx := cliSkillFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.Empty(t, skillNames(fx.derive(ctx)))
+}
+
+func TestEffectiveTenantSkillsKeepsAnExplicitlyInstalledBrowserOnCLI(t *testing.T) {
+	fx := cliSkillFixture(t)
+	require.NoError(t, fx.skills.CreateSkill(context.Background(), &types.TenantSkillEntity{
+		ID: "sk-own", Name: "agent-browser", TenantID: 7, SandboxConfigID: "cfg-1",
+		Status: types.SkillStatusReady, Enabled: true,
+	}))
+
+	got := fx.derive(context.Background())
+
+	count := 0
+	for _, row := range got {
+		if row.Name == "agent-browser" {
+			count++
+			require.False(t, row.Builtin, "the administrator's own skill must win")
+		}
+	}
+	require.Equal(t, 1, count)
+}
+
+func TestListUsableSkillsDoesNotInventAnUninstalledBrowser(t *testing.T) {
+	fx := cliSkillFixture(t)
+	svc := &TenantSkillService{configs: fx.configs, skills: fx.skills}
+
+	require.NotContains(t, skillNames(svc.ListUsableSkills(context.Background(), 7, "cfg-1")), "agent-browser")
+}
+
 func TestListUsableSkillsOnHostUsesDiskNotSnapshot(t *testing.T) {
 	repo := newInstallSkillRepo()
 	for _, row := range []*types.TenantSkillEntity{

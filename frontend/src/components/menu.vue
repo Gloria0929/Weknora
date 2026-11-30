@@ -699,20 +699,26 @@
         <t-checkbox
           :checked="isAllBatchSelected"
           :indeterminate="isBatchIndeterminate"
+          :disabled="batchDeleting"
           @change="toggleBatchSelectAll"
         >
           {{ t("batchManage.selectAll") }}
         </t-checkbox>
       </div>
       <div class="batch-footer-right">
-        <t-button size="small" variant="text" @click="exitBatchMode">
+        <t-button
+          size="small"
+          variant="text"
+          :disabled="batchDeleting"
+          @click="exitBatchMode"
+        >
           {{ t("batchManage.cancel") }}
         </t-button>
         <t-button
           size="small"
           theme="danger"
           variant="base"
-          :disabled="batchSelectedIds.length === 0"
+          :disabled="batchDeleting || batchSelectedIds.length === 0"
           :loading="batchDeleting"
           @click="handleInlineBatchDelete"
         >
@@ -824,6 +830,7 @@ import {
 } from "./sessionSidebarSourceFilter";
 import { logout as logoutApi, updateMyPreferences } from "@/api/auth";
 import { useMenuStore } from "@/stores/menu";
+import { useSettingsStore } from "@/stores/settings";
 import { useAssistantStore } from "@/stores/assistant";
 import { useSessionActivityStore } from "@/stores/sessionActivity";
 import { useAuthStore } from "@/stores/auth";
@@ -1037,7 +1044,9 @@ watch(
 );
 const commandPaletteStore = useCommandPaletteStore();
 const assistantStore = useAssistantStore();
-const assistantName = computed(() => assistantStore.displayName || t('assistant.title'));
+const assistantName = computed(
+  () => assistantStore.displayName || t("assistant.title"),
+);
 
 // Platform-aware label for the ⌘K hint. navigator.platform is deprecated but
 // the alternatives (userAgentData.platform) aren't universally available yet;
@@ -1606,18 +1615,21 @@ const mouseleaveBotDown = () => {
 };
 
 const enterBatchMode = (folderId = "") => {
+  if (batchDeleting.value) return;
   batchMode.value = true;
   batchScopeFolderId.value = folderId;
   batchSelectedIds.value = [];
 };
 
 const exitBatchMode = () => {
+  if (batchDeleting.value) return;
   batchMode.value = false;
   batchScopeFolderId.value = "";
   batchSelectedIds.value = [];
 };
 
 const toggleBatchSelect = (id: string) => {
+  if (batchDeleting.value) return;
   const idx = batchSelectedIds.value.indexOf(id);
   if (idx > -1) {
     batchSelectedIds.value.splice(idx, 1);
@@ -1627,15 +1639,18 @@ const toggleBatchSelect = (id: string) => {
 };
 
 const toggleBatchSelectAll = (checked: boolean) => {
+  if (batchDeleting.value) return;
   batchSelectedIds.value = checked ? [...batchSessionIds.value] : [];
 };
 
 const handleInlineBatchDelete = () => {
-  if (batchSelectedIds.value.length === 0) return;
+  if (batchDeleting.value || batchSelectedIds.value.length === 0) return;
+  const selectedIds = [...batchSelectedIds.value];
   // 限定文件夹时绝不可走 deleteAllSessions（那是清空整个会话列表），
   // 全选也只应删除该文件夹内的会话。
   const isDeleteAll = isAllBatchSelected.value && !batchScopeFolderId.value;
   const displayCount = batchDisplayCount.value;
+  let submitted = false;
   const confirmDialog = DialogPlugin.confirm({
     header: t("batchManage.deleteConfirmTitle"),
     body: isDeleteAll
@@ -1645,15 +1660,25 @@ const handleInlineBatchDelete = () => {
     confirmBtn: { content: t("batchManage.delete"), theme: "danger" as const },
     cancelBtn: t("batchManage.cancel"),
     theme: "warning",
+    confirmOnEnter: false,
+    onClose: () => {
+      if (!batchDeleting.value) confirmDialog.destroy();
+    },
     onConfirm: async () => {
+      if (submitted || batchDeleting.value) return;
+      submitted = true;
       batchDeleting.value = true;
       try {
-        let res: any;
-        if (isDeleteAll) {
-          res = await deleteAllSessions();
-        } else {
-          res = await batchDelSessions([...batchSelectedIds.value]);
-        }
+        confirmDialog.update({
+          confirmLoading: true,
+          closeOnEscKeydown: false,
+          closeOnOverlayClick: false,
+          closeBtn: false,
+          cancelBtn: { content: t("batchManage.cancel"), disabled: true },
+        });
+        const res = isDeleteAll
+          ? await deleteAllSessions()
+          : await batchDelSessions(selectedIds);
         if (res && res.success === true) {
           if (isDeleteAll) {
             usemenuStore.clearMenuArr();
@@ -1661,30 +1686,30 @@ const handleInlineBatchDelete = () => {
             await getMessageList();
           } else {
             let next = sessionBuckets.value;
-            for (const id of batchSelectedIds.value) {
+            for (const id of selectedIds)
               next = removeSessionFromBuckets(next, id);
-            }
             sessionBuckets.value = next;
             syncMenuStoreFromBuckets();
           }
           const currentChatId = route.params.chatid as string;
           if (
             currentChatId &&
-            (isDeleteAll || batchSelectedIds.value.includes(currentChatId))
-          ) {
+            (isDeleteAll || selectedIds.includes(currentChatId))
+          )
             router.push("/platform/creatChat");
-          }
           batchSelectedIds.value = [];
+          batchMode.value = false;
+          batchScopeFolderId.value = "";
           MessagePlugin.success(t("batchManage.deleteSuccess"));
-          exitBatchMode();
         } else {
           MessagePlugin.error(t("batchManage.deleteFailed"));
         }
       } catch {
         MessagePlugin.error(t("batchManage.deleteFailed"));
+      } finally {
+        batchDeleting.value = false;
+        confirmDialog.destroy();
       }
-      batchDeleting.value = false;
-      confirmDialog.destroy();
     },
   });
 };
@@ -2372,6 +2397,8 @@ const gotopage = async (path: string) => {
     return;
   } else {
     if (path === "creatChat") {
+      // 再次点击当前「新对话」时路由不会变化，仍需清空上一条草稿的引用。
+      if (isInCreatChat.value) useSettingsStore().clearChatReferences();
       // 如果在知识库详情页，跳转到全局对话创建页
       if (isInKnowledgeBase.value) {
         router.push("/platform/creatChat");

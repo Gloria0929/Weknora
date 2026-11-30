@@ -51,7 +51,7 @@
 
 ## 原 docs 目录资源的迁移结果
 
-1. **Swagger 生成包**：生成代码、JSON/YAML 和契约测试已迁至 `internal/swagger/`；`internal/router/router.go` 和 `Makefile` 均使用新路径，普通构建与 CI 不需要临时生成目录。
+1. **Swagger 生成包**：生成代码、JSON/YAML 和契约测试已迁至 `internal/swagger/`，`docs.go` 通过 `//go:embed swagger.json` 复用同一份规范；`internal/router/router.go` 和 `Makefile` 均使用新路径，普通构建与 CI 不需要临时生成目录。
 2. **Lite 发布 README**：已迁至 `release/LITE.md`，`scripts/package-lite.sh` 和 `.github/workflows/release-lite.yml` 从新路径复制到离线发布包。
 3. **README 图片**：已复用 `website-docs/public/` 中的站点资源，仍缺少的 README 专用图片放在 `website-docs/public/readme/`；无引用的旧图片和实验素材已删除。
 4. **历史实验**：`poc/docker-sandbox/` 不属于维护中的产品文档，已随旧目录移除。旧手写正文（包括 API、Wiki 副本、路线图、审计和设计记录）仍可从 Git 历史追溯。
@@ -73,3 +73,5 @@
 - 数据库升级步骤区分生产与开发 Compose；沙箱文档区分桌面 host 与三种服务端命名配置；云镜像标明 systemd 固定路径与首启标记的实际写入时机。
 
 以上属于源代码与配置核对；不将其等同于真实平台接入或生产升级验收。
+
+本分支保留已经使用的迁移编号。此次合入的上游 PostgreSQL 审计字段、凭据库和 IM 索引迁移依次追加为 `000140`、`000141`、`000142`；SQLite 凭据库和 IM 索引追加为 `000055`、`000056`，不重排已有定制迁移。

@@ -50,6 +50,7 @@ var versionedSQLiteTables = []string{
 	"notifications",
 	"session_sandbox_assignments",
 	"sandbox_user_machines",
+	"credential_vault_items",
 }
 
 // versionedSQLiteColumns maps each existing table to the columns that the
@@ -72,18 +73,18 @@ var versionedSQLiteColumns = map[string][]string{
 		"sandbox_config_tenant_id", // 000027
 		"host_workspace_dir",       // 000029
 		"mode", "project_id",       // 000031
-		"project_folder_id",        // 000032
-		"owner_auth_source",        // 000049
+		"project_folder_id", // 000032
+		"owner_auth_source", // 000049
 	},
-	"session_sandbox_assignments": {"released_at", "cleanup_due_at"},    // 000050
-	"tenant_invitations":          {"token", "accepted_count"},          // 000054
-	"embed_channels":              {"allow_memory"},                     // 000060
-	"im_channels":                 {"locale"},                           // 000030
-	"chunks":                      {"source_locators"},                  // 000033
-	"mcp_oauth_tokens":            {"principal_type", "principal_id"},   // 000064
-	"mcp_tool_approvals":          {"enabled", "risk", "observed_risk"}, // 000091, 000131
-	"mcp_services":                {"usage_instructions"},               // 000092
-	"message_artifacts":           {"deleted_at"},                       // 000107
+	"session_sandbox_assignments": {"released_at", "cleanup_due_at"},      // 000050
+	"tenant_invitations":          {"token", "accepted_count"},            // 000054
+	"embed_channels":              {"allow_memory"},                       // 000060
+	"im_channels":                 {"locale"},                             // 000030
+	"chunks":                      {"source_locators"},                    // 000033
+	"mcp_oauth_tokens":            {"principal_type", "principal_id"},     // 000064
+	"mcp_tool_approvals":          {"enabled", "risk", "observed_risk"},   // 000091, 000131
+	"mcp_services":                {"usage_instructions"},                 // 000092
+	"message_artifacts":           {"deleted_at"},                         // 000107
 	"workspace_test_runs":         {"runner_started", "cancel_requested"}, // 000033
 	"tenant_skills": {
 		"envs", "served", "catalog_id", "install_session_id", "install_message_id",
@@ -95,7 +96,7 @@ var versionedSQLiteColumns = map[string][]string{
 	}, // 000028
 }
 
-const expectedSQLiteMigrationVersion = 54
+const expectedSQLiteMigrationVersion = 56
 
 func TestSQLiteMigrationsCreateVersionedSchema(t *testing.T) {
 	repoRoot := sqliteRepoRoot(t)

@@ -1,6 +1,14 @@
-import { get, post, put, del, postChat, getDown } from "../../utils/request";
+import {
+  get,
+  post,
+  put,
+  del,
+  postChat,
+  getDown,
+  postUpload,
+} from "../../utils/request";
 
-export type SessionKind = '' | 'assistant';
+export type SessionKind = "" | "assistant";
 
 export interface SessionSummary {
   id: string;
@@ -21,8 +29,43 @@ export async function createSessions(data: CreateSessionRequest = {}) {
   return post("/api/v1/sessions", data);
 }
 
-export async function getSessionsList(page: number, page_size: number, source?: string, mode?: 'chat' | 'coding', kind?: SessionKind) {
-  const params = new URLSearchParams({ page: String(page), page_size: String(page_size) });
+export interface VoiceTranscription {
+  text: string;
+  duration?: number;
+}
+
+// Transcribes a dictated clip with the agent's ASR model. The agent must have
+// audio upload enabled and an ASR model selected.
+export async function transcribeVoice(
+  audio: Blob,
+  agentId: string,
+  agentSourceTenantId?: string,
+  locale?: string,
+): Promise<{ success: boolean; data: VoiceTranscription }> {
+  const form = new FormData();
+  form.append("file", audio, "voice.wav");
+  form.append("agent_id", agentId);
+  if (agentSourceTenantId)
+    form.append("agent_source_tenant_id", agentSourceTenantId);
+  // The backend turns the UI locale into the ASR language hint (zh-CN -> zh).
+  if (locale) form.append("locale", locale);
+  // Upstream ASR services can take a while on long clips.
+  return postUpload("/api/v1/sessions/transcriptions", form, undefined, {
+    timeout: 120000,
+  });
+}
+
+export async function getSessionsList(
+  page: number,
+  page_size: number,
+  source?: string,
+  mode?: "chat" | "coding",
+  kind?: SessionKind,
+) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(page_size),
+  });
   if (source) {
     params.set("source", source);
   }
@@ -43,7 +86,10 @@ export async function generateSessionsTitle(session_id: string, data: any) {
   return post(`/api/v1/sessions/${session_id}/generate_title`, data);
 }
 
-export async function updateSession(session_id: string, data: { title: string; description?: string }) {
+export async function updateSession(
+  session_id: string,
+  data: { title: string; description?: string },
+) {
   return put(`/api/v1/sessions/${session_id}`, data);
 }
 
@@ -58,31 +104,45 @@ export async function rewindSession(
   session_id: string,
   data: { message_id: string },
 ) {
-  return post(`/api/v1/sessions/${session_id}/rewind`, data, { timeout: 180000 });
+  return post(`/api/v1/sessions/${session_id}/rewind`, data, {
+    timeout: 180000,
+  });
 }
 
-export async function knowledgeChat(data: { session_id: string; query: string; }) {
-  return postChat(`/api/v1/knowledge-chat/${data.session_id}`, { query: data.query, channel: "web" });
+export async function knowledgeChat(data: {
+  session_id: string;
+  query: string;
+}) {
+  return postChat(`/api/v1/knowledge-chat/${data.session_id}`, {
+    query: data.query,
+    channel: "web",
+  });
 }
 
 // Agent chat with streaming support
-export async function agentChat(data: { 
-  session_id: string; 
+export async function agentChat(data: {
+  session_id: string;
   query: string;
   knowledge_base_ids?: string[];
   agent_enabled: boolean;
 }) {
-  return postChat(`/api/v1/agent-chat/${data.session_id}`, { 
+  return postChat(`/api/v1/agent-chat/${data.session_id}`, {
     query: data.query,
     knowledge_base_ids: data.knowledge_base_ids,
     agent_enabled: data.agent_enabled,
-    channel: "web"
+    channel: "web",
   });
 }
 
-export async function getMessageList(data: { session_id: string; limit: number, created_at: string }) {
+export async function getMessageList(data: {
+  session_id: string;
+  limit: number;
+  created_at: string;
+}) {
   if (data.created_at) {
-    return get(`/api/v1/messages/${data.session_id}/load?before_time=${encodeURIComponent(data.created_at)}&limit=${data.limit}`);
+    return get(
+      `/api/v1/messages/${data.session_id}/load?before_time=${encodeURIComponent(data.created_at)}&limit=${data.limit}`,
+    );
   } else {
     return get(`/api/v1/messages/${data.session_id}/load?limit=${data.limit}`);
   }
@@ -145,10 +205,11 @@ export interface ArtifactMeta {
 
 // listMessageArtifacts returns the artifacts attached to a single assistant
 // message. Used by the drawer opened from the message action toolbar.
-export async function listMessageArtifacts(session_id: string, message_id: string) {
-  return get(
-    `/api/v1/sessions/${session_id}/messages/${message_id}/artifacts`,
-  );
+export async function listMessageArtifacts(
+  session_id: string,
+  message_id: string,
+) {
+  return get(`/api/v1/sessions/${session_id}/messages/${message_id}/artifacts`);
 }
 
 // listSessionArtifacts returns every artifact recorded against the whole
@@ -185,8 +246,24 @@ export async function deleteMessageArtifact(
   index: number,
   allVersions = false,
 ) {
-  const query = allVersions ? '?all_versions=true' : '';
+  const query = allVersions ? "?all_versions=true" : "";
   return del(
     `/api/v1/sessions/${session_id}/messages/${message_id}/artifacts/${index}${query}`,
+  );
+}
+
+export async function getHostApprovalMode(session_id: string) {
+  return get(
+    `/api/v1/sessions/${encodeURIComponent(session_id)}/host-approval-mode`,
+  );
+}
+
+export async function setHostApprovalMode(
+  session_id: string,
+  mode: "ask" | "auto",
+) {
+  return put(
+    `/api/v1/sessions/${encodeURIComponent(session_id)}/host-approval-mode`,
+    { mode },
   );
 }

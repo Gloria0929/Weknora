@@ -86,7 +86,7 @@ func TestMCPOAuthWhitelistRejectionReturnsBadRequest(t *testing.T) {
 	svc := &usageMCPService{service: &types.MCPService{
 		ID: "saved", URL: &url, AuthConfig: &types.MCPAuthConfig{AuthType: types.MCPAuthOAuth},
 	}}
-	h := NewMCPOAuthHandler(mcp.NewOAuthManager(nil, nil, nil), nil, svc, nil)
+	h := NewMCPOAuthHandler(mcp.NewOAuthManager(nil, nil, nil), nil, svc, nil, nil)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(middleware.ErrorHandler(), func(c *gin.Context) {

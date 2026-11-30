@@ -549,7 +549,7 @@ const props = defineProps({
   kbIds: { type: Array, default: () => [] },
   embeddedMode: { type: Boolean, default: false },
 });
-const emit = defineEmits(['update:modelId']);
+const emit = defineEmits(["update:modelId"]);
 
 const usemenuStore = useMenuStore();
 const useSettingsStoreInstance = useSettingsStore();
@@ -612,73 +612,79 @@ const route = useRoute();
 const router = useRouter();
 const session_id = ref(props.session_id || route.params.chatid);
 const currentSession = ref(null);
-const isAutomationSession = computed(() => currentSession.value?.kind === 'automation');
+// A session ID can be revisited while requests from its previous visit are still pending.
+let chatLoadVersion = 0;
+const isAutomationSession = computed(
+  () => currentSession.value?.kind === "automation",
+);
 const backgroundItems = ref([]);
-const viewingWorkId = ref('');
+const viewingWorkId = ref("");
 const workOutputVisible = ref(false);
 const viewingWorkTitle = computed(() => {
-    const item = backgroundItems.value.find((row) => row.work_id === viewingWorkId.value);
-    return item?.title || viewingWorkId.value || '';
+  const item = backgroundItems.value.find(
+    (row) => row.work_id === viewingWorkId.value,
+  );
+  return item?.title || viewingWorkId.value || "";
 });
 
 function replaceBackgroundItems(incoming) {
-    const merged = mergeBackgroundWork(backgroundItems.value, incoming);
-    const ids = new Set(incoming.map((item) => item.work_id));
-    const next = merged.filter((item) => ids.has(item.work_id));
-    if (
-        next.length === backgroundItems.value.length
-        && next.every((item, index) => item === backgroundItems.value[index])
-    ) {
-        return;
-    }
-    backgroundItems.value = next;
+  const merged = mergeBackgroundWork(backgroundItems.value, incoming);
+  const ids = new Set(incoming.map((item) => item.work_id));
+  const next = merged.filter((item) => ids.has(item.work_id));
+  if (
+    next.length === backgroundItems.value.length &&
+    next.every((item, index) => item === backgroundItems.value[index])
+  ) {
+    return;
+  }
+  backgroundItems.value = next;
 }
 
 const backgroundPoller = createBackgroundWorkPoller({
-    sessionId: () => String(session_id.value || ''),
-    list: (id, signal) => listBackgroundWork(id, signal),
-    onUpdate: replaceBackgroundItems,
+  sessionId: () => String(session_id.value || ""),
+  list: (id, signal) => listBackgroundWork(id, signal),
+  onUpdate: replaceBackgroundItems,
 });
 
 function startBackgroundWork() {
-    if (!session_id.value) {
-        backgroundItems.value = [];
-        return;
-    }
-    backgroundPoller.start();
+  if (!session_id.value) {
+    backgroundItems.value = [];
+    return;
+  }
+  backgroundPoller.start();
 }
 
 async function refreshBackgroundWork() {
-    if (!session_id.value) return;
-    await backgroundPoller.refresh();
+  if (!session_id.value) return;
+  await backgroundPoller.refresh();
 }
 
 function openWorkOutput(workId) {
-    viewingWorkId.value = workId;
-    workOutputVisible.value = true;
+  viewingWorkId.value = workId;
+  workOutputVisible.value = true;
 }
 
 async function onCancelWork(workId) {
-    const id = String(session_id.value || '');
-    if (!id || !workId) return;
-    try {
-        await cancelBackgroundWork(id, workId);
-    } catch {
-        // Refresh anyway so a rejected stop can leave the row running.
-    }
-    try {
-        if (String(session_id.value || '') === id) await refreshBackgroundWork();
-    } catch {
-        // Keep the last chip. A non-empty list is still on the 5s poller.
-    }
+  const id = String(session_id.value || "");
+  if (!id || !workId) return;
+  try {
+    await cancelBackgroundWork(id, workId);
+  } catch {
+    // Refresh anyway so a rejected stop can leave the row running.
+  }
+  try {
+    if (String(session_id.value || "") === id) await refreshBackgroundWork();
+  } catch {
+    // Keep the last chip. A non-empty list is still on the 5s poller.
+  }
 }
 
 watch(session_id, (id) => {
-    backgroundPoller.stop();
-    backgroundItems.value = [];
-    viewingWorkId.value = '';
-    workOutputVisible.value = false;
-    if (id) backgroundPoller.start();
+  backgroundPoller.stop();
+  backgroundItems.value = [];
+  viewingWorkId.value = "";
+  workOutputVisible.value = false;
+  if (id) backgroundPoller.start();
 });
 
 // 拉 session 详情，并按其 last_request_state 把输入栏状态恢复到当时的发起态。
@@ -689,9 +695,14 @@ const loadSessionAndHydrate = async (sid) => {
   // Capture before awaiting: onMounted sends and clears firstQuery while this
   // request is in flight. A new session must retain the createChat draft.
   const preserveDraft = Boolean(firstQuery.value);
+  const version = chatLoadVersion;
   try {
     const sessionRes = await getSession(sid);
-    if (sessionRes?.data && sid === session_id.value) {
+    if (
+      sessionRes?.data &&
+      version === chatLoadVersion &&
+      sid === session_id.value
+    ) {
       currentSession.value = sessionRes.data;
       const lastState = sessionRes.data.last_request_state;
       useSettingsStoreInstance.hydrateSessionInputState(
@@ -700,6 +711,7 @@ const loadSessionAndHydrate = async (sid) => {
       );
     }
   } catch (error) {
+    if (version !== chatLoadVersion || sid !== session_id.value) return;
     console.error("Failed to load session data:", error);
   }
 };
@@ -1150,10 +1162,10 @@ const isAttachingImStream = ref(false);
 // cards that are still waiting. Clearing on every isReplying change hid a
 // card that replay had just restored.
 watch(session_id, () => {
-    clearComposerApproval();
+  clearComposerApproval();
 });
 watch(isReplying, (replying) => {
-    if (!replying) clearComposerApproval();
+  if (!replying) clearComposerApproval();
 });
 let recoverPollTimer = null;
 // True while polling to recover an in-flight IM reply we couldn't stream. Drives
@@ -1471,6 +1483,8 @@ watch([() => route.params], async (newvalue) => {
     steerQueue.value = [];
     session_id.value = newvalue[0].chatid;
     currentSession.value = null;
+    const version = ++chatLoadVersion;
+    const sid = session_id.value;
     clearCitationChunkCache();
 
     // 切换会话时，重置状态
@@ -1487,9 +1501,10 @@ watch([() => route.params], async (newvalue) => {
     // 并应用自己的 last_request_state（在 loadSessionAndHydrate 内部完成）。
     useSettingsStoreInstance.restoreDefaultsIfSnapshotted();
 
-    await loadSessionAndHydrate(session_id.value);
+    await loadSessionAndHydrate(sid);
+    if (version !== chatLoadVersion) return;
     let data = {
-      session_id: session_id.value,
+      session_id: sid,
       created_at: "",
       limit: limit.value,
     };
@@ -1558,9 +1573,12 @@ const fetchMessageList = (data) => getMessageList(data);
 // its carried-over queue is readable, and treating that gap as "queue is
 // empty" would wipe messages the user can still see.
 const hydrateSteerQueue = async ({ onlyWhenLive = false } = {}) => {
-  if (!session_id.value) return;
+  const sid = session_id.value;
+  const version = chatLoadVersion;
+  if (!sid) return;
   try {
-    const res = await listSteerSession(session_id.value);
+    const res = await listSteerSession(sid);
+    if (version !== chatLoadVersion || sid !== session_id.value) return;
     if (onlyWhenLive && !res?.assistant_message_id) return;
     const items = Array.isArray(res?.items) ? res.items : [];
     steerQueue.value = items
@@ -1582,6 +1600,7 @@ const hydrateSteerQueue = async ({ onlyWhenLive = false } = {}) => {
       if (item.delivery === "inject") previewSteerMessage(messagesList, item);
     }
   } catch (e) {
+    if (version !== chatLoadVersion || sid !== session_id.value) return;
     console.warn("[Steer] Failed to restore queue:", e);
   }
 };
@@ -1610,6 +1629,7 @@ const {
   scrollContainer,
   debug: import.meta.env.DEV,
   onAfterMsgList: async () => {
+    const version = chatLoadVersion;
     activitySessionId.value = String(session_id.value);
     for (const message of messagesList) {
       if (
@@ -1623,6 +1643,7 @@ const {
     if (!steerQueue.value.length) {
       await hydrateSteerQueue();
     }
+    if (version !== chatLoadVersion) return;
     // Resume the trailing *assistant*, not simply the last row: a turn
     // that absorbed a mid-run message ends with the injected user bubble
     // in some orderings, and keying off that row would skip the resume
@@ -1661,7 +1682,8 @@ const {
       });
       // On success the stream resumed normally; on failure the error watcher
       // already took over (quiet recovery for IM), so only clear the flag here.
-      if (!error.value) isAttachingImStream.value = false;
+      if (version === chatLoadVersion && !error.value)
+        isAttachingImStream.value = false;
     }
   },
   onAgentQuery: (data, existingMessage) => {
@@ -1706,16 +1728,18 @@ const showGlobalTypingIndicator = computed(() =>
 );
 
 const getmsgList = (data, isScrollType = false, scrollHeight) => {
+  const sid = String(data?.session_id || session_id.value || "");
+  const version = chatLoadVersion;
+  const isCurrent = () =>
+    version === chatLoadVersion && sid === String(session_id.value || "");
+  if (!isCurrent()) return;
   if (isScrollType) {
     if (historyLoadingMore.value || !hasMoreHistory.value) return;
     historyLoadingMore.value = true;
   }
   return fetchMessageList(data)
     .then(async (res) => {
-      if (
-        data?.session_id &&
-        String(data.session_id) !== String(session_id.value || "")
-      ) {
+      if (!isCurrent()) {
         return;
       }
       const batch = res?.data;
@@ -1740,12 +1764,14 @@ const getmsgList = (data, isScrollType = false, scrollHeight) => {
       await handleMsgList(batch, isScrollType, scrollHeight);
     })
     .catch((err) => {
+      if (!isCurrent()) return;
       console.error("Failed to load messages:", err);
       if (isScrollType) {
         hasMoreHistory.value = false;
       }
     })
     .finally(() => {
+      if (!isCurrent()) return;
       historyLoading.value = false;
       historyLoadingMore.value = false;
       if (!isScrollType && messagesList.length === 0) {
@@ -2122,6 +2148,11 @@ const sendMsg = async (
   attachmentFiles = [],
   options = {},
 ) => {
+  if (!props.embeddedMode && !currentSession.value) {
+    const version = chatLoadVersion;
+    await loadSessionAndHydrate(session_id.value);
+    if (version !== chatLoadVersion || !currentSession.value) return;
+  }
   if (composerLocked.value) return;
   workspaceTurnSignals = [];
   const intent = workspaceIntentFromPrompt(
@@ -2462,38 +2493,42 @@ const recoverIncompleteMessage = () => {
 // answer returns, so attaching retries briefly.
 let attachingResumedRun = false;
 const resumeSuspendedRun = async (pendingId) => {
-    const sessionId = session_id.value;
-    const message = findLastMessage((m) => m.role === 'assistant' && (m.agentEventStream || []).some(
+  const sessionId = session_id.value;
+  const message = findLastMessage(
+    (m) =>
+      m.role === "assistant" &&
+      (m.agentEventStream || []).some(
         (e) => isPromptCard(e) && e.pending_id === pendingId,
-    ));
-    if (!message || !sessionId || isReplying.value) return;
-    const resumeId = persistedAssistantId(message);
-    prepareResumedMessage(message, pendingId);
-    isReplying.value = true;
-    currentAssistantMessageId.value = resumeId;
-    attachingResumedRun = true;
-    try {
-        for (let attempt = 0; attempt < 60; attempt++) {
-            await new Promise((resolve) => setTimeout(resolve, 500));
-            if (session_id.value !== sessionId) return;
-            await startStream({
-                session_id: sessionId,
-                query: resumeId,
-                method: 'GET',
-                url: '/api/v1/sessions/continue-stream',
-                resume_pending_id: pendingId,
-            });
-            if (!error.value) return;
-        }
-    } finally {
-        attachingResumedRun = false;
+      ),
+  );
+  if (!message || !sessionId || isReplying.value) return;
+  const resumeId = persistedAssistantId(message);
+  prepareResumedMessage(message, pendingId);
+  isReplying.value = true;
+  currentAssistantMessageId.value = resumeId;
+  attachingResumedRun = true;
+  try {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (session_id.value !== sessionId) return;
+      await startStream({
+        session_id: sessionId,
+        query: resumeId,
+        method: "GET",
+        url: "/api/v1/sessions/continue-stream",
+        resume_pending_id: pendingId,
+      });
+      if (!error.value) return;
     }
-    if (error.value && session_id.value === sessionId) {
-        MessagePlugin.error(error.value);
-        isReplying.value = false;
-        loading.value = false;
-        currentAssistantMessageId.value = '';
-    }
+  } finally {
+    attachingResumedRun = false;
+  }
+  if (error.value && session_id.value === sessionId) {
+    MessagePlugin.error(error.value);
+    isReplying.value = false;
+    loading.value = false;
+    currentAssistantMessageId.value = "";
+  }
 };
 provide(resumeSuspendedRunKey, resumeSuspendedRun);
 
@@ -2501,19 +2536,29 @@ const assistant = useAssistantStore();
 // The assistant panel's conversation takes messages asked from the page (the
 // selection bubble, the editor toolbar) once its history is in.
 if (props.embeddedMode) {
-    watch([() => assistant.queuedMessage, historyLoading], ([message, pending]) => {
-        if (!message || pending) return;
-        assistant.takeQueuedMessage();
-        if (isReplying.value || loading.value) {
-            // Mid-reply it waits in the input box for the user to send.
-            inputFieldRef.value?.prefill?.(message.query);
-            return;
-        }
-        sendMsg(message.query, inputFieldRef.value?.getComposerModelId?.() || props.modelId);
-    }, { immediate: true });
-    watch(() => assistant.focusRequest, () => {
-        inputFieldRef.value?.focusInput?.();
-    });
+  watch(
+    [() => assistant.queuedMessage, historyLoading],
+    ([message, pending]) => {
+      if (!message || pending) return;
+      assistant.takeQueuedMessage();
+      if (isReplying.value || loading.value) {
+        // Mid-reply it waits in the input box for the user to send.
+        inputFieldRef.value?.prefill?.(message.query);
+        return;
+      }
+      sendMsg(
+        message.query,
+        inputFieldRef.value?.getComposerModelId?.() || props.modelId,
+      );
+    },
+    { immediate: true },
+  );
+  watch(
+    () => assistant.focusRequest,
+    () => {
+      inputFieldRef.value?.focusInput?.();
+    },
+  );
 }
 
 watch(error, (newError) => {
@@ -2580,6 +2625,8 @@ const handleSessionMutation = (event) => {
     };
   }
   if (detail.messagesCleared) {
+    chatLoadVersion++;
+    historyLoading.value = false;
     messagesList.splice(0);
     steerQueue.value = [];
     created_at.value = "";
@@ -2655,6 +2702,7 @@ onMounted(async () => {
   }
 });
 const clearData = () => {
+  chatLoadVersion++;
   if (!props.embeddedMode) sessionActivity.detach(activitySessionId.value);
   activitySessionId.value = "";
   stopStream();
@@ -2669,6 +2717,7 @@ const clearData = () => {
   isImRecovering.value = false;
 };
 onUnmounted(() => {
+  chatLoadVersion++;
   if (!props.embeddedMode) sessionActivity.detach(activitySessionId.value);
   activitySessionId.value = "";
   window.removeEventListener(SESSION_MUTATION_EVENT, handleSessionMutation);
@@ -2693,7 +2742,7 @@ onBeforeRouteUpdate((to, from, next) => {
 });
 </script>
 <style lang="less" scoped>
-@import '../../components/css/chat-scrollbar.less';
+@import "../../components/css/chat-scrollbar.less";
 .chat {
   // 水平方向不留 padding，让滚动条贴到内容区最右缘；
   // 消息列与输入列各自用 --chat-content-inset 做左右对称的留白（窄屏时才可见）。
@@ -2788,7 +2837,12 @@ onBeforeRouteUpdate((to, from, next) => {
   }
 }
 
-.chat-child-detail { flex: 1; min-height: 0; width: 100%; overflow: hidden; }
+.chat-child-detail {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
 
 .chat_thread {
   position: relative;
@@ -2900,11 +2954,11 @@ onBeforeRouteUpdate((to, from, next) => {
 }
 
 .host-approval-pop {
-    width: 100%;
-    max-width: 800px;
-    margin: 0 auto 8px;
-    padding: 0 16px;
-    box-sizing: border-box;
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto 8px;
+  padding: 0 16px;
+  box-sizing: border-box;
 }
 
 .chat_composer {
@@ -3036,16 +3090,18 @@ onBeforeRouteUpdate((to, from, next) => {
 }
 
 .automation-session-notice {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 16px 0;
-    color: var(--td-text-color-secondary);
-    font-size: var(--app-text-sm);
-    line-height: 1.6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px 0;
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-sm);
+  line-height: 1.6;
 
-    > .t-icon { flex-shrink: 0; }
+  > .t-icon {
+    flex-shrink: 0;
+  }
 }
 
 .msg_list {

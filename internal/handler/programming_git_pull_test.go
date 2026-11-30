@@ -71,9 +71,9 @@ func TestProgrammingGitPullRealignKeepsLocalChanges(t *testing.T) {
 	}
 }
 
-// When the remote touched the same file the fast-forward cannot apply at all.
-// The branch must be put back exactly as it was rather than left rewound.
-func TestProgrammingGitPullRealignRollsBackOnOverlap(t *testing.T) {
+// An explicit realign follows upstream by preserving overlapping local edits
+// as visible working-tree conflicts, with the original commits backed up.
+func TestProgrammingGitPullRealignKeepsConflictsAndRecoverableBackups(t *testing.T) {
 	h, m := newProgrammingGitTest(t)
 	origin := t.TempDir()
 	programmingGitRun(t, m, "init", "--bare", "-q", origin)
@@ -92,6 +92,7 @@ func TestProgrammingGitPullRealignRollsBackOnOverlap(t *testing.T) {
 	programmingGitRun(t, other, "add", "-A")
 	programmingGitRun(t, other, "commit", "-q", "-m", "remote update")
 	programmingGitRun(t, other, "push", "-q", "origin", "main")
+	remoteHead := strings.TrimSpace(programmingGitRun(t, other, "rev-parse", "HEAD"))
 
 	programmingGitWrite(t, m, "app.txt", "local\n")
 	programmingGitRun(t, m, "add", "-A")
@@ -100,21 +101,27 @@ func TestProgrammingGitPullRealignRollsBackOnOverlap(t *testing.T) {
 
 	body, _ := json.Marshal(map[string]bool{"realign": true})
 	var result struct {
-		Pulled         bool   `json:"pulled"`
-		Detail         string `json:"detail"`
-		RollbackFailed bool   `json:"rollback_failed"`
+		Pulled    bool   `json:"pulled"`
+		Conflicts bool   `json:"conflicts"`
+		BackupRef string `json:"backup_ref"`
+		StashRef  string `json:"stash_ref"`
 	}
 	programmingGitCall(t, h.GitPull, "POST", "/git-pull", string(body), &result)
-	if result.Pulled || result.Detail == "" {
-		t.Fatalf("overlapping update must be refused: %+v", result)
+	if !result.Pulled || !result.Conflicts || result.BackupRef == "" || result.StashRef == "" {
+		t.Fatalf("overlapping edits must remain visible with recoverable backups: %+v", result)
 	}
-	if result.RollbackFailed {
-		t.Fatal("the branch was left rewound")
+	if got := strings.TrimSpace(programmingGitRun(t, m, "rev-parse", "HEAD")); got != remoteHead {
+		t.Fatalf("HEAD = %s, want remote head %s", got, remoteHead)
 	}
-	if got := strings.TrimSpace(programmingGitRun(t, m, "rev-parse", "HEAD")); got != localHead {
-		t.Fatalf("HEAD = %s, want the original %s", got, localHead)
+	if got := strings.TrimSpace(programmingGitRun(t, m, "rev-parse", result.BackupRef)); got != localHead {
+		t.Fatalf("original commit was not retained in the backup: %s", got)
 	}
-	if status := programmingGitRun(t, m, "status", "--porcelain"); status != "" {
-		t.Fatalf("the tree should be clean again, got %q", status)
+	for _, ref := range []string{result.BackupRef, result.StashRef} {
+		if got := programmingGitRun(t, m, "show", ref+":app.txt"); got != "local\n" {
+			t.Fatalf("saved local content was lost in %s: %q", ref, got)
+		}
+	}
+	if status := programmingGitRun(t, m, "status", "--porcelain"); !strings.Contains(status, "UU app.txt") {
+		t.Fatalf("overlapping file must stay marked as a conflict: %q", status)
 	}
 }

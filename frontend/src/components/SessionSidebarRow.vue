@@ -56,7 +56,10 @@
     <div
       v-if="!batchMode || hasBadge"
       class="session-row-menu-wrap"
-      :class="{ 'session-row-menu-wrap--badge': hasBadge, 'session-row-menu-wrap--foldered': nested && !batchMode }"
+      :class="{
+        'session-row-menu-wrap--badge': hasBadge,
+        'session-row-menu-wrap--foldered': nested && !batchMode,
+      }"
       @click.stop
     >
       <span
@@ -95,17 +98,19 @@
         @visible-change="onMenuVisibleChange"
       >
         <button
+          ref="menuTrigger"
           type="button"
           class="menu-more-wrap"
           :aria-label="t('chatHeader.moreActions')"
           aria-haspopup="menu"
           :aria-expanded="menuOpen"
+          @keydown.esc="dismissMenu"
           @click.stop
         >
           <t-icon name="ellipsis" class="menu-more" />
         </button>
         <template #content>
-          <div class="card-menu" @click.stop>
+          <div class="card-menu" @click.stop @keydown.esc="dismissMenu">
             <template v-if="menuMode === 'menu'">
               <template
                 v-for="(option, index) in menuOptions"
@@ -185,16 +190,16 @@
             <div v-else class="session-action-confirm">
               <div class="session-action-confirm__title">
                 {{
-                  menuMode === 'clear'
-                    ? t('chatHeader.clearConfirmTitle')
-                    : t('chatHeader.deleteConfirmTitle')
+                  menuMode === "clear"
+                    ? t("chatHeader.clearConfirmTitle")
+                    : t("chatHeader.deleteConfirmTitle")
                 }}
               </div>
               <div class="session-action-confirm__body">
                 {{
-                  menuMode === 'clear'
-                    ? t('chatHeader.clearConfirmBody')
-                    : t('chatHeader.deleteConfirmBody')
+                  menuMode === "clear"
+                    ? t("chatHeader.clearConfirmBody")
+                    : t("chatHeader.deleteConfirmBody")
                 }}
               </div>
               <div class="session-action-confirm__footer">
@@ -203,7 +208,7 @@
                   class="session-action-confirm__btn"
                   @click="backToMenu"
                 >
-                  {{ t('common.cancel') }}
+                  {{ t("common.cancel") }}
                 </button>
                 <button
                   type="button"
@@ -211,9 +216,9 @@
                   @click="confirmDangerAction"
                 >
                   {{
-                    menuMode === 'clear'
-                      ? t('common.clear')
-                      : t('common.delete')
+                    menuMode === "clear"
+                      ? t("common.clear")
+                      : t("common.delete")
                   }}
                 </button>
               </div>
@@ -226,84 +231,85 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
-import { useI18n } from 'vue-i18n'
+import { computed, nextTick, ref } from "vue";
+import { useI18n } from "vue-i18n";
 import {
   normalizeSessionTitleDraft,
   SESSION_TITLE_MAX_LENGTH,
-} from './sessionTitleEdit'
-import { useSessionTitleMotion } from '@/composables/useSessionTitleMotion'
+} from "./sessionTitleEdit";
+import { useSessionTitleMotion } from "@/composables/useSessionTitleMotion";
 
 interface SessionMenuOption {
-  content: string
-  value: string
-  theme?: 'default' | 'success' | 'warning' | 'error' | 'primary'
-  prefixIcon?: any
+  content: string;
+  value: string;
+  theme?: "default" | "success" | "warning" | "error" | "primary";
+  prefixIcon?: any;
   /** 有值时该项渲染为带右侧飞出子菜单的父项，点击父项本身不触发动作。 */
-  children?: SessionMenuOption[]
+  children?: SessionMenuOption[];
   /** 在其上方渲染一条分隔线，用于把子菜单里的固定项与列表项分开。 */
-  dividerBefore?: boolean
+  dividerBefore?: boolean;
 }
 
-type MenuMode = 'menu' | 'clear' | 'delete'
+type MenuMode = "menu" | "clear" | "delete";
 
 const props = defineProps<{
   item: {
-    id: string
-    path: string
-    title: string
-    is_pinned?: boolean
-    user_id?: string
-    parent_session_id?: string
-  }
-  batchMode: boolean
-  activePath: string
-  selectedIds: string[]
-  menuOptions: SessionMenuOption[]
-  running?: boolean
-  unread?: boolean
+    id: string;
+    path: string;
+    title: string;
+    is_pinned?: boolean;
+    user_id?: string;
+    parent_session_id?: string;
+  };
+  batchMode: boolean;
+  activePath: string;
+  selectedIds: string[];
+  menuOptions: SessionMenuOption[];
+  running?: boolean;
+  unread?: boolean;
   /** Session appears inside a user-created folder. */
-  nested?: boolean
-}>()
+  nested?: boolean;
+}>();
 
 const emit = defineEmits<{
-  (e: 'navigate'): void
-  (e: 'toggle-select'): void
-  (e: 'menu-click', data: { value: string }): void
-  (e: 'rename-submit', data: { title: string }): void
-  (e: 'hover-in'): void
-  (e: 'hover-out'): void
-}>()
+  (e: "navigate"): void;
+  (e: "toggle-select"): void;
+  (e: "menu-click", data: { value: string }): void;
+  (e: "rename-submit", data: { title: string }): void;
+  (e: "hover-in"): void;
+  (e: "hover-out"): void;
+}>();
 
-const { t } = useI18n()
+const { t } = useI18n();
 
-const menuOpen = ref(false)
-const menuMode = ref<MenuMode>('menu')
-const titleEditing = ref(false)
-const titleDraft = ref('')
-const titleInputRef = ref<HTMLInputElement | null>(null)
-const titleTextRef = ref<HTMLElement | null>(null)
+const menuOpen = ref(false);
+const menuTrigger = ref<HTMLButtonElement | null>(null);
+const menuMode = ref<MenuMode>("menu");
+const titleEditing = ref(false);
+const titleDraft = ref("");
+const titleInputRef = ref<HTMLInputElement | null>(null);
+const titleTextRef = ref<HTMLElement | null>(null);
 useSessionTitleMotion(
   titleTextRef,
   () => props.item.id,
   () => props.item.title,
-)
+);
 
 const showUnread = computed(
   () =>
     Boolean(props.unread) &&
     !props.running &&
     props.activePath !== props.item.path,
-)
+);
 const hasBadge = computed(() =>
   Boolean(props.running || showUnread.value || props.item.parent_session_id),
-)
+);
 
 const menuOverlayClass = computed(() =>
-  menuMode.value === 'menu'
-    ? 'card-more session-action-menu-popup'
-    : 'card-more session-action-menu-popup is-confirm',
-)
+  menuMode.value === "menu"
+    ? "card-more session-action-menu-popup"
+    : "card-more session-action-menu-popup is-confirm",
+);
 
 /**
  * API/渠道会话的 owner 是合成主体（api_external_user:<tenant>:<EMP_ID> /
@@ -312,91 +318,100 @@ const menuOverlayClass = computed(() =>
  * 普通账号会话（user_id 为空或为真实用户 UUID）不显示。
  */
 interface ApiOwnerTag {
-  kind: 'user' | 'key'
-  label: string
-  full: string
+  kind: "user" | "key";
+  label: string;
+  full: string;
 }
-const API_EXTERNAL_USER_PREFIX = 'api_external_user:'
-const API_TENANT_KEY_PREFIX = 'api_tenant_key:'
+const API_EXTERNAL_USER_PREFIX = "api_external_user:";
+const API_TENANT_KEY_PREFIX = "api_tenant_key:";
 
 const apiOwnerTag = computed<ApiOwnerTag | null>(() => {
-  const uid = props.item.user_id || ''
+  const uid = props.item.user_id || "";
   if (uid.startsWith(API_EXTERNAL_USER_PREFIX)) {
-    const tail = uid.slice(API_EXTERNAL_USER_PREFIX.length)
-    const segments = tail.split(':').filter(Boolean)
-    const label = segments.length ? segments[segments.length - 1] : tail
-    return label ? { kind: 'user', label, full: uid } : null
+    const tail = uid.slice(API_EXTERNAL_USER_PREFIX.length);
+    const segments = tail.split(":").filter(Boolean);
+    const label = segments.length ? segments[segments.length - 1] : tail;
+    return label ? { kind: "user", label, full: uid } : null;
   }
   if (uid.startsWith(API_TENANT_KEY_PREFIX)) {
-    return { kind: 'key', label: 'API', full: uid }
+    return { kind: "key", label: "API", full: uid };
   }
-  return null
-})
+  return null;
+});
+
+function dismissMenu(event: KeyboardEvent): void {
+  if (!menuOpen.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  menuOpen.value = false;
+  menuMode.value = "menu";
+  nextTick(() => menuTrigger.value?.focus());
+}
 
 const onMenuVisibleChange = (visible: boolean): void => {
-  if (!visible) menuMode.value = 'menu'
-}
+  if (!visible) menuMode.value = "menu";
+};
 
 const backToMenu = (): void => {
-  menuMode.value = 'menu'
-}
+  menuMode.value = "menu";
+};
 
 const shouldShowDividerBefore = (value: string, index: number): boolean => {
-  if (index === 0) return false
-  return value === 'clearMessages'
-}
+  if (index === 0) return false;
+  return value === "clearMessages";
+};
 
 const startTitleEdit = (): void => {
-  menuOpen.value = false
-  menuMode.value = 'menu'
-  titleDraft.value = props.item.title || ''
-  titleEditing.value = true
+  menuOpen.value = false;
+  menuMode.value = "menu";
+  titleDraft.value = props.item.title || "";
+  titleEditing.value = true;
   nextTick(() => {
-    titleInputRef.value?.focus()
-    titleInputRef.value?.select()
-  })
-}
+    titleInputRef.value?.focus();
+    titleInputRef.value?.select();
+  });
+};
 
 const cancelTitleEdit = (): void => {
-  titleEditing.value = false
-  titleDraft.value = ''
-}
+  titleEditing.value = false;
+  titleDraft.value = "";
+};
 
 const submitTitleEdit = (): void => {
   // Enter 会先触发 form submit，随后 input blur 再进一次；必须同步退出编辑态防重入。
-  if (!titleEditing.value) return
-  const nextTitle = normalizeSessionTitleDraft(titleDraft.value)
-  const currentTitle = normalizeSessionTitleDraft(props.item.title || '')
-  titleEditing.value = false
-  titleDraft.value = ''
-  if (!nextTitle || nextTitle === currentTitle) return
-  emit('rename-submit', { title: nextTitle })
-}
+  if (!titleEditing.value) return;
+  const nextTitle = normalizeSessionTitleDraft(titleDraft.value);
+  const currentTitle = normalizeSessionTitleDraft(props.item.title || "");
+  titleEditing.value = false;
+  titleDraft.value = "";
+  if (!nextTitle || nextTitle === currentTitle) return;
+  emit("rename-submit", { title: nextTitle });
+};
 
 const handleMenuClick = (option: SessionMenuOption): void => {
-  if (option.value === 'rename') {
-    startTitleEdit()
-    return
+  if (option.value === "rename") {
+    startTitleEdit();
+    return;
   }
-  if (option.value === 'clearMessages') {
-    menuMode.value = 'clear'
-    return
+  if (option.value === "clearMessages") {
+    menuMode.value = "clear";
+    return;
   }
-  if (option.value === 'delete') {
-    menuMode.value = 'delete'
-    return
+  if (option.value === "delete") {
+    menuMode.value = "delete";
+    return;
   }
-  menuOpen.value = false
-  menuMode.value = 'menu'
-  emit('menu-click', { value: option.value })
-}
+  menuOpen.value = false;
+  menuMode.value = "menu";
+  emit("menu-click", { value: option.value });
+};
 
 const confirmDangerAction = (): void => {
-  const value = menuMode.value === 'clear' ? 'clearMessages' : 'delete'
-  menuOpen.value = false
-  menuMode.value = 'menu'
-  emit('menu-click', { value })
-}
+  const value = menuMode.value === "clear" ? "clearMessages" : "delete";
+  menuOpen.value = false;
+  menuMode.value = "menu";
+  emit("menu-click", { value });
+};
 </script>
 
 <style scoped lang="less">

@@ -58,16 +58,16 @@ jobs:
           modules=()
           if git diff --name-only --diff-filter=ACMR "$diff_range" -- \
                .golangci.yml .github/workflows/go-lint.yml | grep -q .; then
-            modules=("." "cli" "client")
+            modules=(".")
           else
             if git diff --name-only --diff-filter=ACMR "$diff_range" -- \
                  '*.go' ':!cli/**' ':!client/**' go.mod go.sum | grep -q .; then
               modules+=(".")
             fi
-            if git diff --name-only --diff-filter=ACMR "$diff_range" -- 'cli/**' | grep -q .; then
+            if [ -f cli/go.mod ] && git diff --name-only --diff-filter=ACMR "$diff_range" -- 'cli/**' | grep -q .; then
               modules+=("cli")
             fi
-            if git diff --name-only --diff-filter=ACMR "$diff_range" -- 'client/**' | grep -q .; then
+            if [ -f client/go.mod ] && git diff --name-only --diff-filter=ACMR "$diff_range" -- 'client/**' | grep -q .; then
               modules+=("client")
             fi
           fi

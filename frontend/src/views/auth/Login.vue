@@ -323,12 +323,14 @@ import {
   type InviteLookup,
 } from "@/api/auth";
 import { useAuthStore } from "@/stores/auth";
+import { normalizeMainLocale, setI18nLanguage } from "@/i18n";
 import { useI18n } from "vue-i18n";
 import {
   SUPPORTED_LOCALES,
   type SupportedLocale,
 } from "@/i18n/resolveDefaultLocale";
 import { useTheme } from "@/composables/useTheme";
+import { getApiBaseUrl } from "@/utils/api-base";
 
 const router = useRouter();
 const route = useRoute();
@@ -522,7 +524,7 @@ const persistLoginResponse = async (response: any, skipRedirect = false) => {
 };
 
 const getBackendOIDCRedirectURI = () =>
-  `${window.location.origin}/api/v1/auth/oidc/callback`;
+  `${window.location.origin}${getApiBaseUrl()}/api/v1/auth/oidc/callback`;
 
 const loadOIDCConfig = async () => {
   try {

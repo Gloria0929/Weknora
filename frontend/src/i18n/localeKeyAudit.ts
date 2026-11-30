@@ -1,5 +1,5 @@
-import { execSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -14,7 +14,9 @@ import {
   REGISTERED_AUDIT_ACTION_ENTRIES,
 } from './auditActionRegistry.ts'
 import { AUDIT_ACTION_LOCALE_DEFAULTS, getAuditActionLocaleDefault } from './auditActionLocaleDefaults.ts'
-import { writeLocaleModule } from './localeSerialize.ts'
+import { LOCALE_DOMAINS, splitLocaleBundleByDomain } from './locales/domains.ts'
+import { writeLocaleBarrelModule, writeLocaleModule } from './localeSerialize.ts'
+import { mergeLocale } from './mergeLocale.ts'
 
 import enUS from './locales/en-US.ts'
 import jaJP from './locales/ja-JP.ts'
@@ -195,7 +197,7 @@ export function collectLocaleKeys(root: unknown): Set<string> {
 
 function isAuditableSourceFile(path: string): boolean {
   if (!SOURCE_EXTENSIONS.test(path)) return false
-  if (path.includes('/i18n/locales/')) return false
+  if (path.replaceAll('\\', '/').includes('/i18n/locales/')) return false
   if (TEST_FILE_PATTERN.test(path)) return false
   return true
 }
@@ -702,7 +704,13 @@ export function writePrunedLocaleFiles(
   localesDir = LOCALES_DIR,
 ): void {
   for (const localeName of LOCALE_ORDER) {
-    writeLocaleModule(join(localesDir, `${localeName}.ts`), bundles[localeName])
+    const localeDir = join(localesDir, localeName)
+    mkdirSync(localeDir, { recursive: true })
+    const byDomain = splitLocaleBundleByDomain(bundles[localeName])
+    for (const domain of LOCALE_DOMAINS) {
+      writeLocaleModule(join(localeDir, `${domain}.ts`), byDomain[domain])
+    }
+    writeLocaleBarrelModule(join(localesDir, `${localeName}.ts`), localeName, LOCALE_DOMAINS)
   }
 }
 
@@ -712,9 +720,26 @@ export async function loadLocaleBundlesFromDisk(
   localesDir = LOCALES_DIR,
 ): Promise<Record<LocaleName, LocaleTree>> {
   const bundles = {} as Record<LocaleName, LocaleTree>
+  const cacheBust = Date.now()
   for (const localeName of LOCALE_ORDER) {
+    const localeDir = join(localesDir, localeName)
+    if (existsSync(localeDir)) {
+      const merged: LocaleTree = {}
+      for (const domain of LOCALE_DOMAINS) {
+        const domainPath = join(localeDir, `${domain}.ts`)
+        if (!existsSync(domainPath)) continue
+        const mod = await import(`${pathToFileURL(domainPath).href}?disk=${cacheBust}`)
+        Object.assign(merged, structuredClone(mod.default) as LocaleTree)
+      }
+      const customPath = join(localeDir, 'custom.ts')
+      if (existsSync(customPath)) {
+        const custom = await import(`${pathToFileURL(customPath).href}?disk=${cacheBust}`)
+        bundles[localeName] = mergeLocale(merged, structuredClone(custom.default) as LocaleTree)
+      } else bundles[localeName] = merged
+      continue
+    }
     const filePath = join(localesDir, `${localeName}.ts`)
-    const mod = await import(`${pathToFileURL(filePath).href}?disk=${Date.now()}`)
+    const mod = await import(`${pathToFileURL(filePath).href}?disk=${cacheBust}`)
     bundles[localeName] = structuredClone(mod.default) as LocaleTree
   }
   return bundles
@@ -724,18 +749,48 @@ export async function loadFullLocaleBundlesFromGit(
   ref = 'HEAD',
 ): Promise<Record<LocaleName, LocaleTree>> {
   const tempDir = mkdtempSync(join(tmpdir(), 'weknora-locales-'))
+  const localesDir = join(tempDir, 'locales')
+  const readGit = (file: string) => {
+    try {
+      return execFileSync('git', ['show', `${ref}:${file}`], {
+        cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      })
+    } catch { return undefined }
+  }
   try {
+    mkdirSync(localesDir, { recursive: true })
+    const workspace = readGit('frontend/src/i18n/workspace.ts')
+    if (workspace) writeFileSync(join(tempDir, 'workspace.ts'), workspace, 'utf8')
     const bundles = {} as Record<LocaleName, LocaleTree>
     for (const localeName of LOCALE_ORDER) {
-      const relativePath = `frontend/src/i18n/locales/${localeName}.ts`
-      const content = execSync(`git show ${ref}:${relativePath}`, {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-      })
-      const filePath = join(tempDir, `${localeName}.ts`)
-      writeFileSync(filePath, content, 'utf8')
-      const mod = await import(pathToFileURL(filePath).href)
-      bundles[localeName] = structuredClone(mod.default) as LocaleTree
+      let hasDomainTree = false
+      let merged: LocaleTree = {}
+      const tempDomainDir = join(localesDir, localeName)
+      mkdirSync(tempDomainDir, { recursive: true })
+      for (const domain of LOCALE_DOMAINS) {
+        const content = readGit(`frontend/src/i18n/locales/${localeName}/${domain}.ts`)
+        if (content === undefined) continue
+        hasDomainTree = true
+        const domainFile = join(tempDomainDir, `${domain}.ts`)
+        writeFileSync(domainFile, content, 'utf8')
+        const mod = await import(pathToFileURL(domainFile).href)
+        Object.assign(merged, structuredClone(mod.default) as LocaleTree)
+      }
+      if (hasDomainTree) {
+        const custom = readGit(`frontend/src/i18n/locales/${localeName}/custom.ts`)
+        if (custom !== undefined) {
+          const file = join(tempDomainDir, 'custom.ts')
+          writeFileSync(file, custom, 'utf8')
+          merged = mergeLocale(merged, structuredClone((await import(pathToFileURL(file).href)).default) as LocaleTree)
+        }
+        bundles[localeName] = merged
+        continue
+      }
+      const content = readGit(`frontend/src/i18n/locales/${localeName}.ts`)
+      if (content === undefined) throw new Error(`Missing locale ${localeName} at ${ref}`)
+      const file = join(localesDir, `${localeName}.ts`)
+      writeFileSync(file, content, 'utf8')
+      bundles[localeName] = structuredClone((await import(pathToFileURL(file).href)).default) as LocaleTree
     }
     return bundles
   } finally {

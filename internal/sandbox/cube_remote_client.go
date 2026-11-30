@@ -454,9 +454,11 @@ func (c *CubeRemoteClient) standardTemplateSpec() map[string]any {
 // two hand-kept copies of the spec would eventually disagree.
 func cubeStandardTemplateSpec(dns []string) map[string]any {
 	spec := map[string]any{
-		"image":             DefaultCubeTemplateImage,
-		"name":              StandardTemplateName,
-		"writableLayerSize": "1G",
+		"image": DefaultCubeTemplateImage,
+		"name":  StandardTemplateName,
+		// Cube has no volumes: the workspaces and installed dependencies of
+		// every session on the machine live on this layer.
+		"writableLayerSize": "64G",
 		"exposedPorts":      []uint16{CubeEnvdPort},
 		// Cube defaults to probing envd, but naming the probe keeps the reason
 		// this image must ship envd visible at the call site.

@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 export function escapeLocaleString(value: string): string {
   return `'${value
@@ -37,4 +38,21 @@ export function serializeLocaleValue(value: unknown, indent = 0): string {
 
 export function writeLocaleModule(file: string, tree: unknown): void {
   writeFileSync(file, `export default ${serializeLocaleValue(tree, 0)}\n`, 'utf8')
+}
+
+export function writeLocaleBarrelModule(
+  file: string,
+  localeName: string,
+  domains: readonly string[],
+): void {
+  const imports = domains.map(
+    (domain) => `import ${domain} from './${localeName}/${domain}.ts'`,
+  )
+  const spreads = domains.map((domain) => `  ...${domain},`)
+  const custom = existsSync(join(dirname(file), localeName, 'custom.ts'))
+  if (custom) imports.push(`import custom from './${localeName}/custom.ts'`, "import { mergeLocale } from '../mergeLocale.ts'")
+  const content = custom
+    ? `${imports.join('\n')}\n\nconst base = {\n${spreads.join('\n')}\n}\n\nexport default mergeLocale(base, custom)\n`
+    : `${imports.join('\n')}\n\nexport default {\n${spreads.join('\n')}\n}\n`
+  writeFileSync(file, content, 'utf8')
 }

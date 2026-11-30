@@ -27,16 +27,26 @@ import {
   listKnowledgeTags,
 } from "@/api/knowledge-base";
 import { listMCPServices, type MCPService } from "@/api/mcp-service";
-import { stopSession } from "@/api/chat";
+import { stopSession, transcribeVoice } from "@/api/chat";
 import type { SteerQueueItem } from "@/api/chat/steer";
 import { chatSubmitShortcut } from "@/utils/chatSubmitShortcut";
+import {
+  loadPreference,
+  savePreference,
+  safeRemoveItem,
+  userKey,
+} from "@/composables/preferenceStorage";
 import { useOrganizationStore } from "@/stores/organization";
 import KnowledgeBaseSelector from "./KnowledgeBaseSelector.vue";
 import MentionSelector from "./MentionSelector.vue";
+import { useAuthStore } from "@/stores/auth";
+import type { BrowserKnowledgeBase } from "@/utils/mentionFileBrowser";
 import AgentSelector from "./AgentSelector.vue";
+import HostApprovalModeSelect from "./HostApprovalModeSelect.vue";
 import { getCaretCoordinates } from "@/utils/caret";
 import { getRootZoom, rectToCssPx, cssViewportSize } from "@/utils/zoom";
 import { type ModelConfig } from "@/api/model";
+import { selectInitialModelId } from "@/utils/modelDefaults";
 import {
   formatContextWindow,
   isDefaultContextWindow,
@@ -86,10 +96,18 @@ import {
   clampLevel,
   type ReasoningLevel,
 } from "@/utils/reasoningEffort";
+import { customAgentStreamMode } from "@/utils/agent-mode";
+import {
+  isVoiceInputSupported,
+  useVoiceInput,
+  type VoiceInputError,
+} from "@/composables/useVoiceInput";
+import { createHoldToTalk, voiceHotkeyLabel } from "@/utils/voiceHotkey";
 
 const route = useRoute();
 const router = useRouter();
 const settingsStore = useSettingsStore();
+const mentionAuth = useAuthStore();
 const browserConnection = useBrowserConnectionStore();
 const uiStore = useUIStore();
 const orgStore = useOrganizationStore();
@@ -290,16 +308,24 @@ const sharedAgentKbList = ref<
 
 // 当智能体改变时，模型、可@知识库列表均跟随新智能体配置；网络搜索由用户主动开启
 // 知识库：用新智能体配置的列表替换当前选中，使已选与可@列表一致（含共享智能体）
-watch([selectedAgentId, agentKnowledgeBases, agentKBSelectionMode], ([newAgentId, newAgentKbs, newKbMode], [oldAgentId]) => {
-  if (settingsStore._isApplyingSessionState) return;
-  if (newAgentId !== oldAgentId && oldAgentId !== undefined && !props.embeddedMode) {
-    if (newKbMode === 'none') {
-      settingsStore.selectKnowledgeBases([]);
-    } else {
-      settingsStore.selectKnowledgeBases(newAgentKbs && newAgentKbs.length > 0 ? [...newAgentKbs] : []);
+watch(
+  [selectedAgentId, agentKnowledgeBases, agentKBSelectionMode],
+  ([newAgentId, newAgentKbs, newKbMode], [oldAgentId]) => {
+    if (settingsStore._isApplyingSessionState) return;
+    if (
+      newAgentId !== oldAgentId &&
+      oldAgentId !== undefined &&
+      !props.embeddedMode
+    ) {
+      if (newKbMode === "none") {
+        settingsStore.selectKnowledgeBases([]);
+      } else {
+        settingsStore.selectKnowledgeBases(
+          newAgentKbs && newAgentKbs.length > 0 ? [...newAgentKbs] : [],
+        );
+      }
     }
-  }
-},
+  },
   { immediate: true },
 );
 
@@ -433,9 +459,11 @@ const isSkillAllowedByAgent = (skillName: string) => {
 };
 
 // 切换智能体时清理不允许的 MCP / Skill @mention
-watch([selectedAgentId, agentMCPSelectionMode, agentSkillsSelectionMode], ([newAgentId], [oldAgentId]) => {
-  if (props.embeddedMode || settingsStore._isApplyingSessionState) return;
-  if (newAgentId === oldAgentId || oldAgentId === undefined) return;
+watch(
+  [selectedAgentId, agentMCPSelectionMode, agentSkillsSelectionMode],
+  ([newAgentId], [oldAgentId]) => {
+    if (props.embeddedMode || settingsStore._isApplyingSessionState) return;
+    if (newAgentId === oldAgentId || oldAgentId === undefined) return;
 
     const mcpMode = agentMCPSelectionMode.value;
     if (mcpMode === "none") {
@@ -541,6 +569,138 @@ const showWebSearchButton = computed(() => {
 });
 const showImageUploadButton = computed(() => isImageUploadEnabledByAgent.value);
 
+// 语音输入：复用智能体的「音频上传 + ASR 模型」配置
+const voiceInputSupported = isVoiceInputSupported();
+const showVoiceButton = computed(() => {
+  if (props.embeddedMode || !voiceInputSupported || !hasAgentConfig.value)
+    return false;
+  const config = currentAgentConfig.value;
+  return config?.audio_upload_enabled === true && !!config?.asr_model_id;
+});
+const voiceHotkeyText = voiceHotkeyLabel();
+// Where the transcript lands: the caret when recording started, else the end.
+let voiceInsertRange: { start: number; end: number } | null = null;
+
+const insertVoiceText = (text: string) => {
+  const current = query.value;
+  const range = voiceInsertRange ?? {
+    start: current.length,
+    end: current.length,
+  };
+  const start = Math.min(range.start, current.length);
+  const end = Math.min(Math.max(range.end, start), current.length);
+  const before = current.slice(0, start);
+  const after = current.slice(end);
+  const lead =
+    before && !/\s$/.test(before) && !/^[\u3000-\u303f\uff00-\uffef]/.test(text)
+      ? " "
+      : "";
+  const inserted = lead + text;
+  query.value = before + inserted + after;
+  voiceInsertRange = null;
+  nextTick(() => {
+    const textarea = getTextareaEl();
+    if (!textarea) return;
+    textarea.focus({ preventScroll: true });
+    const caret = before.length + inserted.length;
+    textarea.setSelectionRange(caret, caret);
+  });
+};
+
+const voiceErrorMessages: Record<VoiceInputError, string> = {
+  unsupported: "input.voiceUnsupported",
+  insecure: "input.voiceInsecureContext",
+  permission: "input.voicePermissionDenied",
+  device: "input.voiceDeviceError",
+  decode: "input.voiceDecodeError",
+  transcribe: "input.voiceTranscribeFailed",
+  empty: "input.voiceEmptyResult",
+  releasedEarly: "input.voiceReleasedEarly",
+};
+
+const voiceInput = useVoiceInput({
+  target: () =>
+    showVoiceButton.value
+      ? {
+          agentId: selectedAgentId.value,
+          agentSourceTenantId:
+            settingsStore.selectedAgentSourceTenantId ?? undefined,
+          locale: locale.value,
+        }
+      : null,
+  transcribe: async (wav, target) => {
+    const res = await transcribeVoice(
+      wav,
+      target.agentId,
+      target.agentSourceTenantId,
+      target.locale,
+    );
+    return res?.data?.text ?? "";
+  },
+  onText: insertVoiceText,
+  onError: (error, detail) => {
+    if (detail) console.warn("[voice input]", error, detail);
+    const message = t(voiceErrorMessages[error]);
+    if (error === "empty" || error === "releasedEarly")
+      MessagePlugin.info(message);
+    else MessagePlugin.warning(message);
+  },
+});
+const voiceState = voiceInput.state;
+const voiceElapsedText = computed(() => {
+  const seconds = Math.floor(voiceInput.elapsedMs.value / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+});
+
+const startVoiceInput = () => {
+  if (!showVoiceButton.value || voiceState.value !== "idle") return;
+  const textarea = getTextareaEl();
+  voiceInsertRange =
+    textarea && document.activeElement === textarea
+      ? { start: textarea.selectionStart, end: textarea.selectionEnd }
+      : null;
+  void voiceInput.start();
+};
+const stopVoiceInput = () => voiceInput.stop();
+
+// The hotkey only targets this input: skip when it is hidden (another chat
+// view owns the page) or when focus sits in some other field or dialog.
+const voiceHotkeyAllowed = () => {
+  if (!showVoiceButton.value || voiceState.value !== "idle") return false;
+  const textarea = getTextareaEl();
+  if (!textarea?.isConnected || textarea.offsetParent === null) return false;
+  const active = document.activeElement as HTMLElement | null;
+  if (active && active !== textarea && active !== document.body) {
+    if (active.closest('[role="dialog"], .t-dialog, .t-drawer')) return false;
+    if (
+      active.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)
+    )
+      return false;
+  }
+  return !isComposing.value;
+};
+const voiceHold = createHoldToTalk({
+  enabled: voiceHotkeyAllowed,
+  onStart: startVoiceInput,
+  onStop: stopVoiceInput,
+});
+const onVoiceKeydown = (e: KeyboardEvent) => voiceHold.keydown(e);
+const onVoiceKeyup = (e: KeyboardEvent) => voiceHold.keyup(e);
+const onVoiceWindowBlur = () => voiceHold.release();
+const onVoiceVisibilityChange = () => {
+  if (document.visibilityState === "hidden") voiceHold.release();
+};
+
+// Press-and-hold on the mic button mirrors the keyboard shortcut.
+const onVoiceButtonPointerDown = (e: PointerEvent) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
+  startVoiceInput();
+};
+const onVoiceButtonPointerUp = () => stopVoiceInput();
+
 // 模型选择是否被智能体锁定 - 已移除锁定逻辑，允许用户自由切换模型
 const isModelLockedByAgent = computed(() => {
   return false;
@@ -565,6 +725,7 @@ const mentionGroupCounts = ref<Partial<Record<MentionItemType, number>>>({});
 // 当前 @ 会话可见的 KB ID 集合（含工具兼容性过滤），分页加载文件时复用，
 // 避免 append 请求把不兼容 KB 的文件漏进来。`null` 表示"不受限制"（非智能体场景）
 const mentionAllowedKbIds = ref<Set<string> | null>(null);
+const mentionBrowserKbs = ref<BrowserKnowledgeBase[]>([]);
 const mentionLoading = ref(false);
 const mentionOffset = ref(0);
 const MENTION_PAGE_SIZE = 20;
@@ -619,13 +780,13 @@ const props = defineProps({
   // defaultModelId.
   modelId: {
     type: String,
-    default: ''
+    default: "",
   },
   // Embedded only: the model used while modelId is empty, normally the open
   // knowledge base's chat model. Falls back to the first available model.
   defaultModelId: {
     type: String,
-    default: ''
+    default: "",
   },
   queuedSteers: {
     type: Array as PropType<SteerQueueItem[]>,
@@ -639,6 +800,33 @@ const props = defineProps({
     default: false,
   },
 });
+
+const hostApprovalModeVisible = computed(
+  () =>
+    !props.embeddedMode &&
+    !!props.sessionId &&
+    deploymentCapabilities.isSupported("settings.sandbox.host"),
+);
+
+// A transcript belongs to the composer context in which it was recorded, not
+// whichever session/agent happens to be selected when ASR finishes.
+watch(
+  () => [
+    props.sessionId,
+    selectedAgentId.value,
+    settingsStore.selectedAgentSourceTenantId,
+    mentionAuth.user?.id,
+    mentionAuth.selectedTenantId,
+    mentionAuth.tenant?.id,
+    showVoiceButton.value,
+  ],
+  () => {
+    voiceInput.cancel();
+    voiceHold.release();
+    voiceInsertRange = null;
+  },
+  { flush: "sync" },
+);
 
 const isAgentEnabled = computed(() => settingsStore.isAgentEnabled);
 const isWebSearchEnabled = computed(() => settingsStore.isWebSearchEnabled);
@@ -846,7 +1034,6 @@ const selectedModelId = computed({
   set: (val: string) =>
     settingsStore.updateConversationModels({ selectedChatModelId: val }),
 });
-const modelsLoading = ref(false);
 const showModelSelector = ref(false);
 const modelButtonRef = ref<HTMLElement>();
 const modelDropdownStyle = ref<Record<string, string>>({});
@@ -1068,15 +1255,46 @@ const loadWebSearchConfig = async (force = false) => {
   }
 };
 
+// 选中的自定义智能体可能刚在编辑页改过运行模式。对话页回到前台时列表会刷新，
+// 但 isAgentEnabled 只在“选择智能体”那一刻同步过，仍是旧值，请求因而走错管线
+// （#4803）。列表刷新后按智能体当前配置纠正一次。
+const syncSelectedAgentModeFromConfig = () => {
+  if (props.embeddedMode) return;
+  const agent = selectedAgent.value;
+  // 列表尚未加载时 selectedAgent 会回退到快速问答占位对象，不能用它推断模式。
+  if (!agent || agent.id !== selectedAgentId.value) return;
+  const shouldEnable = customAgentStreamMode(
+    selectedAgentId.value,
+    agent.config,
+  );
+  if (shouldEnable === null || shouldEnable === settingsStore.isAgentEnabled)
+    return;
+  settingsStore.toggleAgent(shouldEnable);
+};
+
 // 加载智能体列表（我的 + 共享，供选中态与就绪检查用）
 const loadAgents = async (force = false) => {
   try {
     await chatResources.ensureAgents(force);
     ensureSelectedAgentNotDisabled();
+    syncSelectedAgentModeFromConfig();
   } catch (error) {
     console.error("Failed to load agents:", error);
   }
 };
+
+// 会话恢复会按 last_request_state 覆盖 isAgentEnabled，可能把它改回编辑前的旧值；
+// 选中智能体变化时也要重新对齐。挂载后的首次同步由 loadAgents 完成，这里兜住
+// 之后任何一次漂移。
+watch(
+  () =>
+    [
+      selectedAgentId.value,
+      currentAgentConfig.value?.agent_mode,
+      settingsStore.isAgentEnabled,
+    ] as const,
+  () => syncSelectedAgentModeFromConfig(),
+);
 
 // 默认选中的 builtin（builtin-quick-answer）也可能被当前空间管理员停用。
 // 列表加载完后做一次纠偏：若当前选中的是本空间停用的 agent（仅限「我的/builtin」，
@@ -1122,33 +1340,25 @@ const enabledAgents = computed(() =>
   agents.value.filter((a) => !disabledOwnAgentIds.value.includes(a.id)),
 );
 
-// LAST_CHAT_MODEL_KEY scopes the per-user "last selected chat model"
-// to localStorage. The previous implementation wrote this back to the
-// tenant-level KV /tenants/kv/conversation-config — which (a) required
-// Admin+ to mutate, so a Viewer/Contributor switching models in the
-// chat input got a 403, and (b) silently overwrote the tenant default
-// for everyone else. localStorage is per-user-per-browser, which is
-// what "remember my last pick" actually wants.
-const LAST_CHAT_MODEL_KEY = "weknora_last_chat_model_id";
+// The "last selected chat model" lives in localStorage so it survives
+// reloads without a KV round-trip. localStorage is per-browser, not
+// per-user, so the key is namespaced by the active user id via
+// preferenceStorage — otherwise two accounts sharing a browser inherit
+// each other's pick (logout and tenant-switch never cover session-expiry
+// or crash recovery). The un-namespaced legacy key from before this
+// scoping is removed on write so other readers cannot resurrect it.
+const LAST_CHAT_MODEL_LEGACY_KEY = "weknora_last_chat_model_id";
 
-const readLastChatModelID = (): string => {
-  try {
-    return localStorage.getItem(LAST_CHAT_MODEL_KEY) || "";
-  } catch {
-    return "";
-  }
-};
+const readLastChatModelID = (): string =>
+  loadPreference("last_chat_model") || "";
 
 const writeLastChatModelID = (id: string) => {
-  try {
-    if (id) {
-      localStorage.setItem(LAST_CHAT_MODEL_KEY, id);
-    } else {
-      localStorage.removeItem(LAST_CHAT_MODEL_KEY);
-    }
-  } catch {
-    // localStorage may be disabled in incognito mode; ignore.
+  if (id) {
+    savePreference("last_chat_model", id);
+  } else {
+    safeRemoveItem(userKey("last_chat_model"));
   }
+  safeRemoveItem(LAST_CHAT_MODEL_LEGACY_KEY);
 };
 
 // Initial chat-model selection priority: per-user last pick
@@ -1167,39 +1377,46 @@ const initChatModelSelection = () => {
     selectedChatModelId: initialSelection,
     rerankModelId: "",
   });
-  if (!selectedModelId.value) {
-    selectedModelId.value = initialSelection;
-  }
   ensureModelSelection();
 };
 
 const loadChatModels = async (force = false) => {
-  if (modelsLoading.value) return;
-  modelsLoading.value = true;
   try {
     await chatResources.ensureChatModels(force);
-    if (!props.embeddedMode) ensureModelSelection();
+    ensureModelSelection();
   } catch (error) {
     console.error("Failed to load chat models:", error);
     chatResources.invalidate("models");
-  } finally {
-    modelsLoading.value = false;
   }
 };
 
 const ensureModelSelection = () => {
-  if (selectedModelId.value) {
-    return;
-  }
+  // An empty list is authoritative only after a successful load. Shared agents
+  // may name a model that is intentionally absent from the local catalog.
+  if (props.embeddedMode || !chatResources.isLoaded("models")) return;
+  const shared = !!settingsStore.selectedAgentSourceTenantId;
+  if (shared && !selectedSharedAgent.value) return;
+  const isAvailable = (id: string | null | undefined) =>
+    !!id &&
+    ((shared && id === agentModelId.value) ||
+      availableModels.value.some((model) => model.id === id));
   const lastPick = readLastChatModelID();
-  if (lastPick) {
-    selectedModelId.value = lastPick;
-    return;
-  }
-  if (availableModels.value.length > 0) {
-    selectedModelId.value = availableModels.value[0].id || "";
+  if (lastPick && !isAvailable(lastPick)) writeLastChatModelID("");
+  if (isAvailable(selectedModelId.value)) return;
+  const replacement =
+    [lastPick, agentModelId.value].find(isAvailable) ||
+    selectInitialModelId(availableModels.value, "KnowledgeQA") ||
+    "";
+  if (replacement !== selectedModelId.value) {
+    settingsStore.updateConversationModels({
+      selectedChatModelId: replacement,
+      summaryModelId: replacement,
+    });
   }
 };
+
+// Settings can replace the catalog while this composer is already mounted.
+watch(availableModels, ensureModelSelection);
 
 // 智能体身份或其数据到位时，把对话模型同步到智能体配置的 model_id。
 // 修复场景：导航离开再返回时，initChatModelSelection 会用 localStorage 的 lastPick
@@ -1213,7 +1430,11 @@ watch(
     agentModelId,
   ],
   ([, sourceTenantId, newModelId]) => {
-    if (props.embeddedMode || !newModelId || newModelId.trim() === '') return;
+    if (props.embeddedMode) return;
+    if (!newModelId) {
+      ensureModelSelection();
+      return;
+    }
 
     const lastPick = readLastChatModelID();
     const isSharedAgent = !!sourceTenantId;
@@ -1225,6 +1446,8 @@ watch(
       lastPick &&
       selectedModelId.value === lastPick &&
       lastPick !== newModelId &&
+      (!chatResources.isLoaded("models") ||
+        availableModels.value.some((model) => model.id === lastPick)) &&
       (!isSharedAgent || agentModelInList)
     ) {
       return;
@@ -1233,6 +1456,7 @@ watch(
     if (newModelId !== selectedModelId.value) {
       selectedModelId.value = newModelId;
     }
+    ensureModelSelection();
   },
   { immediate: true },
 );
@@ -1259,13 +1483,12 @@ const handleModelChange = (
     selectedModelId.value = "";
     return;
   }
-  if (val === '__add_model__') {
-    if (!props.embeddedMode) selectedModelId.value = readLastChatModelID();
+  if (val === "__add_model__") {
     handleGoToConversationModels();
     return;
   }
   if (props.embeddedMode) {
-    emit('update:modelId', val === EMBEDDED_AUTO_MODEL ? '' : val);
+    emit("update:modelId", val === EMBEDDED_AUTO_MODEL ? "" : val);
     showModelSelector.value = false;
     return;
   }
@@ -1295,26 +1518,41 @@ const selectedModel = computed(() => {
 // What the composer shows and sends. Embedded, an empty or no longer
 // available pick follows the default, which is resolved to a concrete model
 // here so the label always names the model that will answer.
-const EMBEDDED_AUTO_MODEL = '__auto__';
-const embeddedPickedModel = computed(() => props.modelId
-  ? availableModels.value.find(model => model.id === props.modelId) : undefined);
-const embeddedDefaultModel = computed(() =>
-  availableModels.value.find(model => model.id === props.defaultModelId) || availableModels.value[0]);
-const followsDefaultModel = computed(() => props.embeddedMode && !embeddedPickedModel.value);
+const EMBEDDED_AUTO_MODEL = "__auto__";
+const embeddedPickedModel = computed(() =>
+  props.modelId
+    ? availableModels.value.find((model) => model.id === props.modelId)
+    : undefined,
+);
+const embeddedDefaultModel = computed(
+  () =>
+    availableModels.value.find((model) => model.id === props.defaultModelId) ||
+    availableModels.value[0],
+);
+const followsDefaultModel = computed(
+  () => props.embeddedMode && !embeddedPickedModel.value,
+);
 const composerModel = computed(() => {
   if (!props.embeddedMode) return selectedModel.value;
   return embeddedPickedModel.value || embeddedDefaultModel.value;
 });
 const composerModelId = computed(() => {
   if (!props.embeddedMode) return selectedModelId.value;
-  return composerModel.value?.id || '';
+  return composerModel.value?.id || "";
 });
 
-const reasoningLevels = computed(() => supportedLevels(selectedModel.value?.capabilities));
-const agentReasoningLevel = computed(() => clampLevel(
-  levelFromLegacy(currentAgentConfig.value?.thinking, currentAgentConfig.value?.reasoning_effort),
-  reasoningLevels.value,
-));
+const reasoningLevels = computed(() =>
+  supportedLevels(selectedModel.value?.capabilities),
+);
+const agentReasoningLevel = computed(() =>
+  clampLevel(
+    levelFromLegacy(
+      currentAgentConfig.value?.thinking,
+      currentAgentConfig.value?.reasoning_effort,
+    ),
+    reasoningLevels.value,
+  ),
+);
 // Show the effective level while leaving the request unset until the user
 // chooses a different level. Selecting the agent's level restores inheritance.
 const displayedReasoningLevel = computed(
@@ -1351,7 +1589,8 @@ watch(
 // 模型展示名：本空间列表中有则用名称；若为共享智能体且其 model_id 不在本空间列表中则显示“共享智能体配置的模型”
 const selectedModelDisplayName = computed(() => {
   if (composerModel.value) return modelDisplayName(composerModel.value);
-  if (!selectedModelId.value || props.embeddedMode) return t('input.notConfigured');
+  if (!selectedModelId.value || props.embeddedMode)
+    return t("input.notConfigured");
   const isSharedAgent = !!settingsStore.selectedAgentSourceTenantId;
   const modelFromAgent =
     agentModelId.value && agentModelId.value === selectedModelId.value;
@@ -1360,9 +1599,9 @@ const selectedModelDisplayName = computed(() => {
 });
 
 const modelTriggerTooltip = computed(() => {
-  if (isModelLockedByAgent.value) return t('input.modelLockedByAgent');
-  if (followsDefaultModel.value) return t('input.modelAutoHint');
-  return '';
+  if (isModelLockedByAgent.value) return t("input.modelLockedByAgent");
+  if (followsDefaultModel.value) return t("input.modelAutoHint");
+  return "";
 });
 
 const modelDisplayName = (model: ModelConfig) => {
@@ -1382,16 +1621,18 @@ const contextWindowTitle = (tokens?: number) => {
 };
 
 const selectedModelContextLabel = computed(() => {
-  if (!composerModel.value) return '';
+  if (!composerModel.value) return "";
   return formatContextWindow(composerModel.value.parameters?.context_window);
 });
 
 const selectedModelContextIsDefault = computed(() => {
-  return isDefaultContextWindow(composerModel.value?.parameters?.context_window);
+  return isDefaultContextWindow(
+    composerModel.value?.parameters?.context_window,
+  );
 });
 
 const selectedModelContextTitle = computed(() => {
-  if (!composerModel.value) return '';
+  if (!composerModel.value) return "";
   return contextWindowTitle(composerModel.value.parameters?.context_window);
 });
 
@@ -1509,6 +1750,49 @@ let lastMentionQuery = "";
 let pendingMentionLoads = 0;
 // 关键词变化时旧请求可能晚于新请求返回；只采纳最新一次加载的结果
 let mentionLoadSeq = 0;
+const mentionBrowserContext = computed(() => ({
+  key: JSON.stringify([
+    mentionAuth.user?.id,
+    mentionAuth.selectedTenantId,
+    mentionAuth.tenant?.id,
+    props.sessionId,
+    selectedAgentId.value,
+    settingsStore.selectedAgentSourceTenantId,
+    agentKBSelectionMode.value,
+    [...agentKnowledgeBases.value].sort(),
+    [...agentAllowedTools.value].sort(),
+    [...agentSupportedFileTypes.value].sort(),
+  ]),
+  agent_id: settingsStore.selectedAgentSourceTenantId
+    ? selectedAgentId.value || undefined
+    : undefined,
+  agent_source_tenant_id:
+    settingsStore.selectedAgentSourceTenantId || undefined,
+}));
+watch(
+  () => mentionBrowserContext.value.key,
+  () => {
+    showMention.value = false;
+    ++mentionLoadSeq;
+    mentionBrowserKbs.value = [];
+    mentionItems.value = [];
+    mentionLoading.value = false;
+  },
+  { flush: "sync" },
+);
+watch(
+  showMention,
+  (visible) => {
+    if (!visible) {
+      ++mentionLoadSeq;
+      if (mentionSearchTimer) clearTimeout(mentionSearchTimer);
+      mentionSearchTimer = null;
+      mentionBrowserKbs.value = [];
+      mentionLoading.value = false;
+    }
+  },
+  { flush: "sync" },
+);
 const loadMentionItems = async (
   q: string,
   resetIndex = true,
@@ -1516,11 +1800,15 @@ const loadMentionItems = async (
 ) => {
   pendingMentionLoads += 1;
   mentionLoading.value = true;
+  const pending = fetchMentionItems(q, resetIndex, append);
+  const requestSeq = mentionLoadSeq;
   try {
-    await fetchMentionItems(q, resetIndex, append);
+    await pending;
   } finally {
     pendingMentionLoads -= 1;
-    mentionLoading.value = pendingMentionLoads > 0;
+    if (requestSeq === mentionLoadSeq || pendingMentionLoads === 0) {
+      mentionLoading.value = false;
+    }
   }
 };
 
@@ -1561,6 +1849,7 @@ const fetchMentionItems = async (
           agentId,
           sourceTenantId,
         );
+        if (isStale()) return;
         const orgLabel = sharedAgentOrgName.value || "";
         // 保留 capabilities / indexing_strategy，后面过滤时要用
         availableKbs = list.map((kb: any) => ({
@@ -1581,6 +1870,7 @@ const fetchMentionItems = async (
           chunk_count: kb.chunk_count,
         }));
       } catch (e) {
+        if (isStale()) return;
         console.error("[Mention] listKnowledgeBases(agent_id) error:", e);
         availableKbs = [];
         sharedAgentKbList.value = [];
@@ -1642,6 +1932,20 @@ const fetchMentionItems = async (
       ? new Set(availableKbs.map((kb: any) => String(kb.id)))
       : null;
 
+    if (isStale()) return;
+    const canBrowseFiles =
+      !hasAgentConfig.value ||
+      (agentKBSelectionMode.value !== "none" &&
+        toolsConsumeFiles(agentAllowedTools.value));
+    mentionBrowserKbs.value = canBrowseFiles
+      ? availableKbs
+          .filter((kb: any) => !kb.type || kb.type === "document")
+          .map((kb: any) => ({
+            id: String(kb.id),
+            name: kb.name,
+            orgName: kb.org_name,
+          }))
+      : [];
     const kbs = availableKbs.filter(
       (kb: any) =>
         !q || (kb.name && kb.name.toLowerCase().includes(q.toLowerCase())),
@@ -1672,6 +1976,7 @@ const fetchMentionItems = async (
         };
       }),
     );
+    if (isStale()) return;
     nextGroupCounts.kb = kbItems.length;
 
     const tagKeyword = q.trim();
@@ -1705,6 +2010,7 @@ const fetchMentionItems = async (
       console.error("[Mention] listKnowledgeTags error:", e);
       tagItems = [];
     }
+    if (isStale()) return;
 
     const mcpMode = agentMCPSelectionMode.value;
     if (mcpMode !== "none") {
@@ -1727,6 +2033,7 @@ const fetchMentionItems = async (
       // workspace, where they are actually installed. Lite agents store no
       // sandbox config id; their skills live on the host target.
       await deploymentCapabilities.ensureLoaded();
+      if (isStale()) return;
       await editorResources.ensureSkills(
         mentionSkillTargetId(
           hostSkillsOnly(
@@ -1737,6 +2044,7 @@ const fetchMentionItems = async (
         ),
         currentAgentScope.value,
       );
+      if (isStale()) return;
       skillItems = editorResources.skills
         .filter((skill) => isSkillAllowedByAgent(skill.name))
         .map((skill) => ({
@@ -1758,6 +2066,7 @@ const fetchMentionItems = async (
   }
 
   // Fetch Files from API
+  if (isStale()) return;
   // 仅当满足以下两点才加载文件：
   //   1. 智能体确实会用到知识库（kb_selection_mode !== 'none'）；
   //   2. 智能体启用的工具里至少有一个能消费 @ 的文件 ID
@@ -2109,6 +2418,7 @@ const triggerMention = () => {
 };
 
 const onMentionSelect = (item: any) => {
+  if (!showMention.value) return;
   if (item.type === "kb") {
     settingsStore.addKnowledgeBase(item.id);
   } else if (item.type === "file") {
@@ -2247,6 +2557,12 @@ onMounted(() => {
     return;
   }
 
+  // Capture phase so Option+Space is cancelled before the textarea types U+00A0.
+  window.addEventListener("keydown", onVoiceKeydown, true);
+  window.addEventListener("keyup", onVoiceKeyup, true);
+  window.addEventListener("blur", onVoiceWindowBlur);
+  document.addEventListener("visibilitychange", onVoiceVisibilityChange);
+
   browserConnection.watchStatus();
 
   // 并行拉取；若 platform 已预取且缓存未过期则直接复用
@@ -2280,14 +2596,19 @@ onMounted(() => {
     settingsStore.addKnowledgeBase(kbId);
   }
 
-  const prefill = menuStore.consumePrefillQuery();
-  if (prefill) {
-    query.value = prefill;
-    nextTick(() => {
-      const textarea = getTextareaEl();
-      if (textarea) textarea.focus();
-    });
-  }
+  // Searches can target this already-mounted composer.
+  watch(
+    () => menuStore.prefillQuery,
+    (prefill) => {
+      if (!prefill || route.path !== "/platform/creatChat") return;
+      query.value = menuStore.consumePrefillQuery();
+      // Let the closing search panel finish its autofocus before taking focus.
+      requestAnimationFrame(() => {
+        void focusInput();
+      });
+    },
+    { immediate: true },
+  );
 
   // 监听点击外部关闭下拉菜单
   document.addEventListener("click", closeAgentModeSelector);
@@ -2327,6 +2648,10 @@ onBeforeUnmount(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("keydown", onVoiceKeydown, true);
+  window.removeEventListener("keyup", onVoiceKeyup, true);
+  window.removeEventListener("blur", onVoiceWindowBlur);
+  document.removeEventListener("visibilitychange", onVoiceVisibilityChange);
   if (!props.embeddedMode) browserConnection.unwatchStatus();
   window.removeEventListener(
     CHAT_FILE_DROP_EVENT,
@@ -2345,12 +2670,19 @@ onUnmounted(() => {
 });
 
 // 监听路由变化
-watch(() => route.params.kbId, (newKbId) => {
-  if (props.embeddedMode) return;
-  if (newKbId && typeof newKbId === 'string' && !selectedKbIds.value.includes(newKbId)) {
-    settingsStore.addKnowledgeBase(newKbId);
-  }
-});
+watch(
+  () => route.params.kbId,
+  (newKbId) => {
+    if (props.embeddedMode) return;
+    if (
+      newKbId &&
+      typeof newKbId === "string" &&
+      !selectedKbIds.value.includes(newKbId)
+    ) {
+      settingsStore.addKnowledgeBase(newKbId);
+    }
+  },
+);
 
 // 模型 / 联网搜索列表由设置页在写操作后直接写回 chatResources
 // （replaceModels / ensureWebSearchProviders(true)），这里读的是同一份快照，
@@ -2375,11 +2707,19 @@ watch(
 );
 
 const emit = defineEmits<{
-  (e: 'send-msg', query: string, modelId: string, mentionedItems: MentionRequestItem[], imageFiles: File[], attachmentFiles: AttachmentFile[], options: SendMessageOptions): void;
-  (e: 'update:modelId', modelId: string): void;
-  (e: 'stop-generation'): void;
-  (e: 'stop-confirmed'): void;
-  (e: 'stop-failed'): void;
+  (
+    e: "send-msg",
+    query: string,
+    modelId: string,
+    mentionedItems: MentionRequestItem[],
+    imageFiles: File[],
+    attachmentFiles: AttachmentFile[],
+    options: SendMessageOptions,
+  ): void;
+  (e: "update:modelId", modelId: string): void;
+  (e: "stop-generation"): void;
+  (e: "stop-confirmed"): void;
+  (e: "stop-failed"): void;
   // Running input defaults to after; the explicit shortcut/action steers.
   // Empty input while replying shows Stop; typed text also shows Send.
   (
@@ -2427,17 +2767,19 @@ const createSession = async (
       return;
     }
     // Embedded scope belongs to the host, including queued and injected turns.
-    const steerMentions: MentionRequestItem[] = (props.embeddedMode ? [] : allSelectedItems.value).map(item => ({
+    const steerMentions: MentionRequestItem[] = (
+      props.embeddedMode ? [] : allSelectedItems.value
+    ).map((item) => ({
       id: item.id,
       name: item.name,
       type: item.type,
-      kb_type: item.type === 'kb' ? (item.kbType || 'document') : undefined,
+      kb_type: item.type === "kb" ? item.kbType || "document" : undefined,
       kb_id: item.kbId,
       kb_name: item.kbName,
       service_id: item.serviceId,
       skill_name: item.skillName,
     }));
-    emit('steer-msg', val.trim(), steerMentions, delivery);
+    emit("steer-msg", val.trim(), steerMentions, delivery);
     clearvalue();
     void focusInput();
     return;
@@ -2467,7 +2809,7 @@ const createSession = async (
   // 嵌入时 agent/KB 由宿主注入，勿走平台侧 agent 列表与就绪校验。
   // 模型只用宿主的选择，不能把主对话里选的模型带进来。
   if (props.embeddedMode) {
-    emit('send-msg', val, composerModelId.value, [], [], [], options);
+    emit("send-msg", val, composerModelId.value, [], [], [], options);
     clearvalue();
     void focusInput();
     return;
@@ -2535,6 +2877,7 @@ const createSession = async (
   const imageFiles = uploadedImages.value.map((img) => img.file);
   const attachmentFiles = uploadedAttachments.value;
 
+  ensureModelSelection();
   emit(
     "send-msg",
     val,
@@ -2759,6 +3102,7 @@ const handleSelectAgent = async (
       selectedModelId.value = lastPick;
     }
   }
+  ensureModelSelection();
 
   showAgentModeSelector.value = false;
 
@@ -3168,11 +3512,11 @@ onBeforeRouteUpdate((to, from, next) => {
   // The route belongs to the page behind an embedded assistant. Its draft
   // and uploads belong to the assistant session, which the host manages.
   if (!props.embeddedMode) {
-    clearvalue()
-    clearPendingUploads()
+    clearvalue();
+    clearPendingUploads();
   }
-  next()
-})
+  next();
+});
 
 defineExpose({
   focusInput,
@@ -3307,13 +3651,15 @@ defineExpose({
 
       <!-- 选中的知识库和文件标签（显示在输入框内顶部） -->
       <div
-        v-if="$slots.chips || (!codingMode && !embeddedMode && allSelectedItems.length > 0)"
+        v-if="
+          $slots.chips ||
+          (!codingMode && !embeddedMode && allSelectedItems.length > 0)
+        "
       >
         <slot name="chips" />
-        class="selected-tags-inline"
-      >
+        class="selected-tags-inline" >
         <span
-          v-for="item in (codingMode || embeddedMode ? [] : allSelectedItems)"
+          v-for="item in codingMode || embeddedMode ? [] : allSelectedItems"
           :key="`${item.type}:${item.id}`"
           class="mention-chip"
           :class="[
@@ -3381,249 +3727,323 @@ defineExpose({
         <div class="control-left">
           <!-- 嵌入时宿主已定好 agent/KB，只保留模型选择 -->
           <template v-if="!embeddedMode">
-          <!-- Agent 模式切换按钮 -->
-          <div
-            ref="agentModeButtonRef"
-            class="control-btn agent-mode-btn"
-            :class="{
-              'is-normal': !isCustomAgent && !isAgentEnabled,
-              'is-agent': !isCustomAgent && isAgentEnabled,
-              'is-custom': isCustomAgent,
-            }"
-            @click.stop="toggleAgentModeSelector"
-          >
-            <span class="agent-mode-text">
-              {{
-                selectedAgent.name ||
-                (isAgentEnabled
-                  ? $t("input.agentMode")
-                  : $t("input.normalMode"))
-              }}
-            </span>
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 12 12"
-              fill="currentColor"
-              class="dropdown-arrow"
-              :class="{ rotate: showAgentModeSelector }"
-            >
-              <path d="M2.5 4.5L6 8L9.5 4.5H2.5Z" />
-            </svg>
-          </div>
-
-          <!-- Agent 选择器下拉菜单 -->
-          <AgentSelector
-            :visible="showAgentModeSelector"
-            :anchorEl="agentModeButtonRef"
-            :currentAgentId="selectedAgentId"
-            :agents="enabledAgents"
-            :all-models="allModels"
-            @close="closeAgentModeSelector"
-            @select="handleSelectAgent"
-            @not-ready="handleAgentNotReady"
-          />
-
-          <t-tooltip
-            v-if="settingsStore.isAgentStreamMode"
-            placement="top"
-            theme="light"
-            :popupProps="{ overlayClassName: 'input-field-tooltip' }"
-          >
-            <template #content>
-              <div
-                v-if="!browserConnection.knownOffline"
-                class="browser-source-tooltip"
-              >
-                <strong>{{ $t("localBrowser.local") }}</strong>
-                <span>{{ $t("localBrowser.sourceHint") }}</span>
-              </div>
-              <div v-else class="tooltip-with-link">
-                <span>{{ $t(browserSourceUnavailableHint) }}</span>
-                <a href="#" @click.prevent="openBrowserConnectionSettings">{{
-                  $t("localBrowser.openSettings")
-                }}</a>
-              </div>
-            </template>
-            <button
-              type="button"
-              class="control-btn browser-source-btn"
-              :class="{
-                active:
-                  settingsStore.isLocalBrowserEnabled &&
-                  browserConnection.online,
-                disabled: browserConnection.knownOffline,
-              }"
-              :aria-pressed="
-                settingsStore.isLocalBrowserEnabled && browserConnection.online
-              "
-              :aria-disabled="browserConnection.knownOffline"
-              :aria-label="$t('localBrowser.local')"
-              @click.stop="toggleBrowserSource"
-            >
-              <BrowserIcon class="control-icon" />
-            </button>
-          </t-tooltip>
-
-          <!-- WebSearch 开关按钮（智能体未启用时不显示） -->
-          <t-tooltip
-            v-if="showWebSearchButton"
-            placement="top"
-            theme="light"
-            :popupProps="{ overlayClassName: 'input-field-tooltip' }"
-          >
-            <template #content>
-              <span v-if="isWebSearchConfigured">{{
-                isWebSearchEnabled
-                  ? $t("input.webSearch.toggleOff")
-                  : $t("input.webSearch.toggleOn")
-              }}</span>
-              <div v-else class="tooltip-with-link">
-                <span>{{ $t("input.webSearch.notConfigured") }}</span>
-                <a href="#" @click.prevent="handleGoToWebSearchConfig">{{
-                  $t("input.goToAgentSettings")
-                }}</a>
-              </div>
-            </template>
+            <!-- Agent 模式切换按钮 -->
             <div
-              class="control-btn websearch-btn"
+              ref="agentModeButtonRef"
+              class="control-btn agent-mode-btn"
               :class="{
-                active: isWebSearchEnabled && isWebSearchConfigured,
-                disabled: !isWebSearchConfigured,
+                'is-normal': !isCustomAgent && !isAgentEnabled,
+                'is-agent': !isCustomAgent && isAgentEnabled,
+                'is-custom': isCustomAgent,
               }"
-              @click.stop="toggleWebSearch"
+              @click.stop="toggleAgentModeSelector"
             >
+              <span class="agent-mode-text">
+                {{
+                  selectedAgent.name ||
+                  (isAgentEnabled
+                    ? $t("input.agentMode")
+                    : $t("input.normalMode"))
+                }}
+              </span>
               <svg
-                width="18"
-                height="18"
-                viewBox="0 0 18 18"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-                class="control-icon websearch-icon"
-                :class="{ active: isWebSearchEnabled && isWebSearchConfigured }"
-              >
-                <circle
-                  cx="9"
-                  cy="9"
-                  r="7"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  fill="none"
-                />
-                <path
-                  d="M 9 2 A 3.5 7 0 0 0 9 16"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  fill="none"
-                />
-                <path
-                  d="M 9 2 A 3.5 7 0 0 1 9 16"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  fill="none"
-                />
-                <line
-                  x1="2.94"
-                  y1="5.5"
-                  x2="15.06"
-                  y2="5.5"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  stroke-linecap="round"
-                />
-                <line
-                  x1="2.94"
-                  y1="12.5"
-                  x2="15.06"
-                  y2="12.5"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </div>
-          </t-tooltip>
-
-          <!-- 图片上传按钮（智能体未启用时不显示） -->
-          <t-tooltip
-            v-if="showImageUploadButton"
-            placement="top"
-            theme="light"
-            :popupProps="{ overlayClassName: 'input-field-tooltip' }"
-          >
-            <template #content>
-              <span>{{ $t("chat.imageUploadTooltip") }}</span>
-            </template>
-            <div
-              class="control-btn image-upload-btn"
-              :class="{
-                active: uploadedImages.length > 0,
-              }"
-              @click.stop="triggerImageUpload()"
-            >
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 1024 1024"
+                width="12"
+                height="12"
+                viewBox="0 0 12 12"
                 fill="currentColor"
-                class="control-icon"
+                class="dropdown-arrow"
+                :class="{ rotate: showAgentModeSelector }"
               >
-                <path
-                  d="M896 128H128c-35.3 0-64 28.7-64 64v640c0 35.3 28.7 64 64 64h768c35.3 0 64-28.7 64-64V192c0-35.3-28.7-64-64-64zM128 832V192h768l0.1 640H128z"
-                />
-                <path d="M352 448a96 96 0 1 0 0-192 96 96 0 0 0 0 192z" />
-                <path d="M128 768l224-288 160 160 192-256L896 640v128H128z" />
+                <path d="M2.5 4.5L6 8L9.5 4.5H2.5Z" />
               </svg>
-              <span v-if="uploadedImages.length > 0" class="image-count">{{
-                uploadedImages.length
-              }}</span>
             </div>
-          </t-tooltip>
 
-          <!-- 附件上传按钮 -->
-          <t-tooltip
-            placement="top"
-            theme="light"
-            :popupProps="{ overlayClassName: 'input-field-tooltip' }"
-          >
-            <template #content>
-              <span>{{
-                uploadedAttachments.length > 0
-                  ? $t("chat.attachmentWithCount", {
-                      count: uploadedAttachments.length,
-                    })
-                  : $t("chat.attachmentUploadTooltip")
-              }}</span>
-            </template>
-            <div
-              class="control-btn attachment-upload-btn"
-              :class="{ active: uploadedAttachments.length > 0 }"
-              @click.stop="attachmentUploadRef?.triggerFileSelect()"
+            <!-- Agent 选择器下拉菜单 -->
+            <AgentSelector
+              :visible="showAgentModeSelector"
+              :anchorEl="agentModeButtonRef"
+              :currentAgentId="selectedAgentId"
+              :agents="enabledAgents"
+              :all-models="allModels"
+              @close="closeAgentModeSelector"
+              @select="handleSelectAgent"
+              @not-ready="handleAgentNotReady"
+            />
+
+            <HostApprovalModeSelect
+              v-if="hostApprovalModeVisible && sessionId"
+              :session-id="sessionId"
+            />
+
+            <t-tooltip
+              v-if="settingsStore.isAgentStreamMode"
+              placement="top"
+              theme="light"
+              :popupProps="{ overlayClassName: 'input-field-tooltip' }"
             >
-              <!-- 回形针图标 -->
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                class="control-icon"
+              <template #content>
+                <div
+                  v-if="!browserConnection.knownOffline"
+                  class="browser-source-tooltip"
+                >
+                  <strong>{{ $t("localBrowser.local") }}</strong>
+                  <span>{{ $t("localBrowser.sourceHint") }}</span>
+                </div>
+                <div v-else class="tooltip-with-link">
+                  <span>{{ $t(browserSourceUnavailableHint) }}</span>
+                  <a href="#" @click.prevent="openBrowserConnectionSettings">{{
+                    $t("localBrowser.openSettings")
+                  }}</a>
+                </div>
+              </template>
+              <button
+                type="button"
+                class="control-btn browser-source-btn"
+                :class="{
+                  active:
+                    settingsStore.isLocalBrowserEnabled &&
+                    browserConnection.online,
+                  disabled: browserConnection.knownOffline,
+                }"
+                :aria-pressed="
+                  settingsStore.isLocalBrowserEnabled &&
+                  browserConnection.online
+                "
+                :aria-disabled="browserConnection.knownOffline"
+                :aria-label="$t('localBrowser.local')"
+                @click.stop="toggleBrowserSource"
               >
-                <path
-                  d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
-                />
-              </svg>
-              <span
-                v-if="uploadedAttachments.length > 0"
-                class="attachment-count"
-                >{{ uploadedAttachments.length }}</span
+                <BrowserIcon class="control-icon" />
+              </button>
+            </t-tooltip>
+
+            <!-- WebSearch 开关按钮（智能体未启用时不显示） -->
+            <t-tooltip
+              v-if="showWebSearchButton"
+              placement="top"
+              theme="light"
+              :popupProps="{ overlayClassName: 'input-field-tooltip' }"
+            >
+              <template #content>
+                <span v-if="isWebSearchConfigured">{{
+                  isWebSearchEnabled
+                    ? $t("input.webSearch.toggleOff")
+                    : $t("input.webSearch.toggleOn")
+                }}</span>
+                <div v-else class="tooltip-with-link">
+                  <span>{{ $t("input.webSearch.notConfigured") }}</span>
+                  <a href="#" @click.prevent="handleGoToWebSearchConfig">{{
+                    $t("input.goToAgentSettings")
+                  }}</a>
+                </div>
+              </template>
+              <div
+                class="control-btn websearch-btn"
+                :class="{
+                  active: isWebSearchEnabled && isWebSearchConfigured,
+                  disabled: !isWebSearchConfigured,
+                }"
+                @click.stop="toggleWebSearch"
               >
-            </div>
-          </t-tooltip>
-          <slot name="background-work" />
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 18 18"
+                  fill="none"
+                  xmlns="http://www.w3.org/2000/svg"
+                  class="control-icon websearch-icon"
+                  :class="{
+                    active: isWebSearchEnabled && isWebSearchConfigured,
+                  }"
+                >
+                  <circle
+                    cx="9"
+                    cy="9"
+                    r="7"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    fill="none"
+                  />
+                  <path
+                    d="M 9 2 A 3.5 7 0 0 0 9 16"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    fill="none"
+                  />
+                  <path
+                    d="M 9 2 A 3.5 7 0 0 1 9 16"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    fill="none"
+                  />
+                  <line
+                    x1="2.94"
+                    y1="5.5"
+                    x2="15.06"
+                    y2="5.5"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linecap="round"
+                  />
+                  <line
+                    x1="2.94"
+                    y1="12.5"
+                    x2="15.06"
+                    y2="12.5"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+            </t-tooltip>
+
+            <!-- 图片上传按钮（智能体未启用时不显示） -->
+            <t-tooltip
+              v-if="showImageUploadButton"
+              placement="top"
+              theme="light"
+              :popupProps="{ overlayClassName: 'input-field-tooltip' }"
+            >
+              <template #content>
+                <span>{{ $t("chat.imageUploadTooltip") }}</span>
+              </template>
+              <div
+                class="control-btn image-upload-btn"
+                :class="{
+                  active: uploadedImages.length > 0,
+                }"
+                @click.stop="triggerImageUpload()"
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 1024 1024"
+                  fill="currentColor"
+                  class="control-icon"
+                >
+                  <path
+                    d="M896 128H128c-35.3 0-64 28.7-64 64v640c0 35.3 28.7 64 64 64h768c35.3 0 64-28.7 64-64V192c0-35.3-28.7-64-64-64zM128 832V192h768l0.1 640H128z"
+                  />
+                  <path d="M352 448a96 96 0 1 0 0-192 96 96 0 0 0 0 192z" />
+                  <path d="M128 768l224-288 160 160 192-256L896 640v128H128z" />
+                </svg>
+                <span v-if="uploadedImages.length > 0" class="image-count">{{
+                  uploadedImages.length
+                }}</span>
+              </div>
+            </t-tooltip>
+
+            <!-- 附件上传按钮 -->
+            <t-tooltip
+              placement="top"
+              theme="light"
+              :popupProps="{ overlayClassName: 'input-field-tooltip' }"
+            >
+              <template #content>
+                <span>{{
+                  uploadedAttachments.length > 0
+                    ? $t("chat.attachmentWithCount", {
+                        count: uploadedAttachments.length,
+                      })
+                    : $t("chat.attachmentUploadTooltip")
+                }}</span>
+              </template>
+              <div
+                class="control-btn attachment-upload-btn"
+                :class="{ active: uploadedAttachments.length > 0 }"
+                @click.stop="attachmentUploadRef?.triggerFileSelect()"
+              >
+                <!-- 回形针图标 -->
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  class="control-icon"
+                >
+                  <path
+                    d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
+                  />
+                </svg>
+                <span
+                  v-if="uploadedAttachments.length > 0"
+                  class="attachment-count"
+                  >{{ uploadedAttachments.length }}</span
+                >
+              </div>
+            </t-tooltip>
+
+            <!-- 语音输入按钮（智能体启用音频上传并配置 ASR 模型时显示）：按住说话 -->
+            <t-tooltip
+              v-if="showVoiceButton"
+              placement="top"
+              theme="light"
+              :popupProps="{ overlayClassName: 'input-field-tooltip' }"
+            >
+              <template #content>
+                <span v-if="voiceState === 'preparing'">{{
+                  $t("input.voicePreparing")
+                }}</span>
+                <span v-else-if="voiceState === 'recording'">{{
+                  $t("input.voiceRecording")
+                }}</span>
+                <span v-else-if="voiceState === 'transcribing'">{{
+                  $t("input.voiceTranscribing")
+                }}</span>
+                <span v-else>{{
+                  $t("input.voiceTooltip", { shortcut: voiceHotkeyText })
+                }}</span>
+              </template>
+              <button
+                type="button"
+                class="control-btn voice-input-btn"
+                :class="{
+                  'is-preparing': voiceState === 'preparing',
+                  'is-recording': voiceState === 'recording',
+                  'is-transcribing': voiceState === 'transcribing',
+                }"
+                :aria-label="
+                  $t('input.voiceTooltip', { shortcut: voiceHotkeyText })
+                "
+                :aria-pressed="
+                  voiceState === 'preparing' || voiceState === 'recording'
+                "
+                :disabled="voiceState === 'transcribing'"
+                @click.stop
+                @pointerdown="onVoiceButtonPointerDown"
+                @pointerup="onVoiceButtonPointerUp"
+                @pointercancel="onVoiceButtonPointerUp"
+                @lostpointercapture="onVoiceButtonPointerUp"
+              >
+                <t-loading v-if="voiceState === 'transcribing'" size="14px" />
+                <svg
+                  v-else
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  class="control-icon"
+                >
+                  <rect x="9" y="3" width="6" height="11" rx="3" />
+                  <path d="M5 11a7 7 0 0 0 14 0" />
+                  <path d="M12 18v3" />
+                </svg>
+                <span v-if="voiceState === 'recording'" class="voice-elapsed">{{
+                  voiceElapsedText
+                }}</span>
+              </button>
+            </t-tooltip>
+
+            <slot name="background-work" />
           </template>
           <slot v-if="embeddedMode" name="background-work" />
 
@@ -3696,14 +4116,27 @@ defineExpose({
           </t-tooltip>
 
           <!-- 模型显示 -->
-          <t-tooltip :content="modelTriggerTooltip" :disabled="!modelTriggerTooltip">
-            <div class="model-display" :class="{ 'agent-controlled': isModelLockedByAgent }">
-              <div ref="modelButtonRef" class="model-selector-trigger" @click.stop="toggleModelSelector">
+          <t-tooltip
+            :content="modelTriggerTooltip"
+            :disabled="!modelTriggerTooltip"
+          >
+            <div
+              class="model-display"
+              :class="{ 'agent-controlled': isModelLockedByAgent }"
+            >
+              <div
+                ref="modelButtonRef"
+                class="model-selector-trigger"
+                @click.stop="toggleModelSelector"
+              >
                 <span class="model-selector-name">
                   {{ selectedModelDisplayName }}
                 </span>
-                <span v-if="followsDefaultModel && composerModel" class="model-selector-default">
-                  {{ $t('input.modelAuto') }}
+                <span
+                  v-if="followsDefaultModel && composerModel"
+                  class="model-selector-default"
+                >
+                  {{ $t("input.modelAuto") }}
                 </span>
                 <span
                   v-else-if="selectedModelContextLabel"
@@ -3725,12 +4158,23 @@ defineExpose({
               </div>
             </div>
           </t-tooltip>
-          <t-popup v-if="!embeddedMode && reasoningLevels.length > 0" v-model:visible="showReasoningSelector"
-            trigger="click" placement="top-right" :disabled="composerLocked"
-            :overlay-inner-style="{ padding: '4px', borderRadius: 'var(--app-radius-lg)' }"
-            @visible-change="handleReasoningVisibleChange">
-            <button type="button" class="model-selector-trigger reasoning-effort-trigger"
-              :disabled="composerLocked" :class="{ disabled: composerLocked }"
+          <t-popup
+            v-if="!embeddedMode && reasoningLevels.length > 0"
+            v-model:visible="showReasoningSelector"
+            trigger="click"
+            placement="top-right"
+            :disabled="composerLocked"
+            :overlay-inner-style="{
+              padding: '4px',
+              borderRadius: 'var(--app-radius-lg)',
+            }"
+            @visible-change="handleReasoningVisibleChange"
+          >
+            <button
+              type="button"
+              class="model-selector-trigger reasoning-effort-trigger"
+              :disabled="composerLocked"
+              :class="{ disabled: composerLocked }"
               :aria-label="`${$t('modelSettings.debug.reasoningEffort')}: ${$t(levelLabelKey(displayedReasoningLevel))}`"
               :title="$t('modelSettings.debug.reasoningEffort')"
               aria-haspopup="menu"
@@ -3808,22 +4252,41 @@ defineExpose({
                 </button>
               </div>
               <div class="model-selector-content">
-                <div v-if="embeddedMode && embeddedDefaultModel" class="model-option"
+                <div
+                  v-if="embeddedMode && embeddedDefaultModel"
+                  class="model-option"
                   :class="{ selected: followsDefaultModel }"
-                  :title="$t('input.modelAutoHint')" @click="handleModelChange(EMBEDDED_AUTO_MODEL)">
+                  :title="$t('input.modelAutoHint')"
+                  @click="handleModelChange(EMBEDDED_AUTO_MODEL)"
+                >
                   <div class="model-option-left">
                     <div class="model-option-name-wrap">
-                      <span class="model-option-name">{{ $t('input.modelFollowDefault') }}</span>
-                      <span class="model-option-raw-name">{{ modelDisplayName(embeddedDefaultModel) }}</span>
+                      <span class="model-option-name">{{
+                        $t("input.modelFollowDefault")
+                      }}</span>
+                      <span class="model-option-raw-name">{{
+                        modelDisplayName(embeddedDefaultModel)
+                      }}</span>
                     </div>
                   </div>
                   <span class="model-option-check">
-                    <t-icon v-if="followsDefaultModel" name="check" size="14px" />
+                    <t-icon
+                      v-if="followsDefaultModel"
+                      name="check"
+                      size="14px"
+                    />
                   </span>
                 </div>
-                <div v-for="model in availableModels" :key="model.id" class="model-option"
-                  :class="{ selected: !followsDefaultModel && model.id === composerModelId }"
-                  @click="handleModelChange(model.id || '')">
+                <div
+                  v-for="model in availableModels"
+                  :key="model.id"
+                  class="model-option"
+                  :class="{
+                    selected:
+                      !followsDefaultModel && model.id === composerModelId,
+                  }"
+                  @click="handleModelChange(model.id || '')"
+                >
                   <div class="model-option-left">
                     <div class="model-option-name-wrap">
                       <span class="model-option-name">{{
@@ -3851,7 +4314,11 @@ defineExpose({
                     }}</span
                   >
                   <span class="model-option-check">
-                    <t-icon v-if="model.id === composerModelId" name="check" size="14px" />
+                    <t-icon
+                      v-if="model.id === composerModelId"
+                      name="check"
+                      size="14px"
+                    />
                   </span>
                 </div>
                 <div
@@ -3918,8 +4385,15 @@ defineExpose({
         :searchable="isMentionTriggeredByButton"
         :group-counts="mentionGroupCounts"
         v-model:activeIndex="mentionActiveIndex"
+        :browser-knowledge-bases="mentionBrowserKbs"
+        :browser-context="mentionBrowserContext"
+        :browser-file-types="agentSupportedFileTypes"
+        :browser-selected-ids="selectedFileIds"
+        :browser-whole-kb-ids="settingsStore.getSelectedKnowledgeBases()"
+        :browser-tag-kb-ids="selectedTags.map((tag) => tag.kbId)"
         @update:query="onMentionSearchInput"
         @close="closeMentionFromPopup"
+        @focus-input="getTextareaEl()?.focus()"
         @select="onMentionSelect"
         @loadMore="loadMoreMentionItems"
       />
@@ -4498,6 +4972,58 @@ const getImgSrc = (url: string) => {
     align-items: center;
     justify-content: center;
     line-height: 1;
+  }
+}
+
+/* Voice input (hold to talk) */
+.voice-input-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 5px;
+  background: transparent;
+  color: var(--td-text-color-secondary);
+  touch-action: none;
+
+  &:hover {
+    background: var(--td-bg-color-secondarycontainer-hover);
+    color: var(--td-text-color-primary);
+  }
+
+  &.is-preparing {
+    background: var(--td-warning-color-light);
+    color: var(--td-warning-color);
+    cursor: progress;
+  }
+
+  &.is-recording {
+    background: var(--td-error-color-light);
+    color: var(--td-error-color);
+    animation: voice-input-pulse 1.2s ease-in-out infinite;
+  }
+
+  &.is-transcribing {
+    cursor: progress;
+  }
+
+  .voice-elapsed {
+    font-size: var(--app-text-2xs);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes voice-input-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--td-error-color-focus);
+  }
+  50% {
+    box-shadow: 0 0 0 4px var(--td-error-color-focus);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-input-btn.is-recording {
+    animation: none;
   }
 }
 
