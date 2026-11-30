@@ -356,11 +356,21 @@
             :sessionId="session_id"
             :assistantMessageId="currentAssistantMessageId"
             :embeddedMode="embeddedMode"
+            :model-id="modelId"
+            :default-model-id="defaultModelId"
+            @update:model-id="(id) => emit('update:modelId', id)"
             :queuedSteers="
               steerQueue.filter((item) => item.delivery === 'after')
             "
             :canSteer="isAgentStreamSession()"
-          ></InputField>
+          >
+            <template v-if="$slots['composer-chips']" #chips>
+              <slot name="composer-chips" />
+            </template>
+            <template v-if="$slots['composer-controls']" #controls>
+              <slot name="composer-controls" />
+            </template>
+          </InputField>
         </div>
       </div>
       <div v-if="!embeddedMode" class="chat_overlays">
@@ -410,6 +420,10 @@
 <script setup>
 import { makeSteerClientId } from "@/utils/steerId";
 import { storeToRefs } from "pinia";
+import {
+  childAgentTaskLookupKey,
+  findChildAgentTask,
+} from "@/composables/useChildAgentTabs";
 import {
   ref,
   onMounted,
@@ -548,6 +562,11 @@ const props = defineProps({
   agentId: { type: String, default: "" },
   kbIds: { type: Array, default: () => [] },
   embeddedMode: { type: Boolean, default: false },
+  // The embedded assistant owns its draft, model and per-message page scope.
+  initialQuery: { type: String, default: "" },
+  hostScope: { type: Function, default: null },
+  modelId: { type: String, default: "" },
+  defaultModelId: { type: String, default: "" },
 });
 const emit = defineEmits(["update:modelId"]);
 
@@ -574,7 +593,9 @@ const {
   firstQuestionOrigin,
 } = storeToRefs(usemenuStore);
 // Capture before the initial send consumes firstQuery; the child focuses after mounting.
-const focusComposerOnMount = Boolean(firstQuery.value);
+const focusComposerOnMount = Boolean(
+  props.embeddedMode ? props.initialQuery : firstQuery.value,
+);
 const {
   onChunk,
   error,
@@ -719,6 +740,7 @@ const inputFieldRef = ref();
 const created_at = ref("");
 const limit = ref(20);
 const messagesList = reactive([]);
+provide(childAgentTaskLookupKey, (task) => findChildAgentTask(messagesList, task));
 const workspaceRevision = ref(0);
 const workspacePath = ref("");
 const workspaceFileView = ref("source");
@@ -1474,6 +1496,8 @@ const getUserQuery = (index) => {
 };
 
 watch([() => route.params], async (newvalue) => {
+  // The route belongs to the page behind the assistant, not its conversation.
+  if (props.embeddedMode) return;
   isFirstEnter.value = true;
   if (newvalue[0].chatid) {
     if (!firstQuery.value) {
@@ -2337,8 +2361,9 @@ const sendMsg = async (
 
   // Get knowledge_base_ids from settings store (selected by user via KnowledgeBaseSelector)
   // Merge @mentioned KB/file IDs so retrieval uses the same targets user @mentioned (including shared KBs)
+  const hostScope = props.embeddedMode && props.hostScope ? props.hostScope() : null;
   const sidebarKbIds = props.embeddedMode
-    ? props.kbIds
+    ? hostScope?.knowledgeBaseIds || props.kbIds
     : useSettingsStoreInstance.settings.selectedKnowledgeBases || [];
   const sidebarFileIds = props.embeddedMode
     ? []
@@ -2416,6 +2441,8 @@ const sendMsg = async (
     query: value,
     suggestion_attribution: suggestionAttribution || undefined,
     question_origin: options?.questionOrigin,
+    page_context: agentEnabled ? hostScope?.pageContext || undefined : undefined,
+    assistant_access: agentEnabled ? hostScope?.assistantAccess || undefined : undefined,
     method: "POST",
     url: endpoint,
   });
@@ -2637,6 +2664,8 @@ const handleSessionMutation = (event) => {
 };
 
 onBeforeMount(async () => {
+  // Opening the assistant must not rewrite the main chat's selected agent/KBs.
+  if (props.embeddedMode) return;
   // 若从智能体列表点击共享智能体进入，URL 带 agent_id 与 source_tenant_id，同步到 store
   const agentIdFromQuery =
     props.agentId || (route.query.agent_id && String(route.query.agent_id));
@@ -2668,7 +2697,14 @@ onMounted(async () => {
   loading.value = false;
   isReplying.value = false;
 
-  if (firstQuery.value) {
+  if (props.embeddedMode && props.initialQuery) {
+    scrollLock.value = true;
+    historyLoading.value = false;
+    sendMsg(
+      props.initialQuery,
+      inputFieldRef.value?.getComposerModelId?.() || props.modelId,
+    );
+  } else if (!props.embeddedMode && firstQuery.value) {
     workspaceAutoRevealPending = !props.embeddedMode;
     sandboxPanel.autoOpenAllowed.value = true;
     scrollLock.value = true;

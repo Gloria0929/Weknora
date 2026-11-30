@@ -86,7 +86,7 @@
         </t-button>
         <t-loading v-else-if="historyLoading" size="small" />
       </div>
-      <div v-show="!showHistory" class="assistant-panel__conversation">
+      <div v-show="!showHistory && !childTabs.activeId.value" class="assistant-panel__conversation">
         <section v-if="assistant.actionSuggestions && assistant.sessionId" class="assistant-suggestions"
           :aria-label="assistant.actionSuggestions.label">
           <div class="assistant-suggestions__header">
@@ -160,6 +160,12 @@
           </div>
         </div>
       </div>
+      <!-- Keep opened conversations mounted so hidden tabs retain their stream and scroll position. -->
+      <div v-for="tab in childTabs.tabs.value" :key="tab.id"
+        v-show="!showHistory && childTabs.activeId.value === tab.id" class="assistant-panel__conversation">
+        <ChildAgentStream :task="tab.task"
+          :active="assistant.visible && !showHistory && childTabs.activeId.value === tab.id" />
+      </div>
     </div>
   </aside>
   </Teleport>
@@ -172,6 +178,7 @@ import { useRoute } from 'vue-router'
 import { DialogPlugin, MessagePlugin } from 'tdesign-vue-next'
 import ChatView from '@/views/chat/index.vue'
 import ChildAgentTabBar from '@/views/chat/components/ChildAgentTabBar.vue'
+import ChildAgentStream from '@/views/chat/components/ChildAgentStream.vue'
 import { createChildAgentTabs, childAgentTabsKey } from '@/composables/useChildAgentTabs'
 import { useFloatingPreviewDrag } from '@/composables/useFloatingPreviewDrag'
 import InputField from '@/components/Input-field.vue'

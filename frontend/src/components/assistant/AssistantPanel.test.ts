@@ -73,11 +73,16 @@ async function fixture(
   const dialogs: any[] = []
   const listCalls: any[][] = []
   const deleted: string[] = []
+  let tabs!: ReturnType<typeof childAgentTabs.createChildAgentTabs>
+  const childMounted: string[] = [], childUnmounted: string[] = [], mainUnmounted: string[] = []
+  const childOutput = vue.reactive<Record<string, string>>({})
   const emptyComponent = vue.defineComponent({ inheritAttrs: false, render: () => null })
   const ChatView = vue.defineComponent({
     inheritAttrs: false,
     props: ['session_id', 'initialQuery', 'hostScope'],
     setup(props) {
+      tabs = vue.inject(childAgentTabs.childAgentTabsKey)!
+      vue.onUnmounted(() => mainUnmounted.push(props.session_id))
       vue.onMounted(() => {
         mounted.push({ sessionId: props.session_id, query: props.initialQuery })
         // ChatView sends initialQuery on mount and reads hostScope during send.
@@ -86,6 +91,28 @@ async function fixture(
         }
       })
       return () => null
+    },
+  })
+  const ChildAgentStream = vue.defineComponent({
+    props: ['task', 'active'],
+    setup(props) {
+      vue.onMounted(() => childMounted.push(props.task.sessionId))
+      vue.onUnmounted(() => childUnmounted.push(props.task.sessionId))
+      return () => vue.h('div', { class: 'test-child-stream', 'data-session': props.task.sessionId,
+        'data-active': props.active, 'data-status': props.task.status, 'data-run': props.task.runId },
+      childOutput[props.task.sessionId] || '')
+    },
+  })
+  const TabBar = vue.defineComponent({
+    props: ['tabs', 'activeId'],
+    setup(props, { emit }) {
+      return () => vue.h('div', [
+        vue.h('button', { 'aria-label': 'select-main', onClick: () => emit('select', '') }),
+        ...props.tabs.flatMap((tab: any) => [
+          vue.h('button', { 'aria-label': `select-${tab.task.name}`, onClick: () => emit('select', tab.id) }),
+          vue.h('button', { 'aria-label': `close-${tab.task.name}`, onClick: () => emit('close', tab.id) }),
+        ]),
+      ])
     },
   })
   const viewport = { innerWidth: 1440, innerHeight: 1000, addEventListener() {}, removeEventListener() {} }
@@ -103,7 +130,8 @@ async function fixture(
       DialogPlugin: { confirm: (options: any) => { dialogs.push(options); return { destroy() {} } } },
     },
     '@/views/chat/index.vue': ChatView,
-    '@/views/chat/components/ChildAgentTabBar.vue': emptyComponent,
+    '@/views/chat/components/ChildAgentTabBar.vue': TabBar,
+    '@/views/chat/components/ChildAgentStream.vue': ChildAgentStream,
     '@/composables/useChildAgentTabs': childAgentTabs,
     '@/composables/useFloatingPreviewDrag': floatingDrag,
     '@/components/Input-field.vue': emptyComponent,
@@ -185,8 +213,80 @@ async function fixture(
     await flush()
   }
   await flush()
-  return { workspaceChanged: () => workspaceChanged?.(), workspaceRefreshes: () => workspaceRefreshes, route, auth, assistant, mounted, sent, menuEntries, sessionStorage, localStorage, findAll, click, listCalls, deleted, dialogs, errors, close: () => app.unmount() }
+  return { tabs: () => tabs, childOutput, childMounted, childUnmounted, mainUnmounted, workspaceChanged: () => workspaceChanged?.(), workspaceRefreshes: () => workspaceRefreshes, route, auth, assistant, mounted, sent, menuEntries, sessionStorage, localStorage, findAll, click, listCalls, deleted, dialogs, errors, close: () => app.unmount() }
 }
+
+test('assistant child tabs show live views without remounting the main or hidden child conversations', async () => {
+  const f = await fixture()
+  try {
+    f.assistant.open({ query: 'Coordinate this work' })
+    await flush()
+    const child = (name: string) => vue.ref({ id: name, name, displayName: name,
+      sessionId: `child-${name}`, runId: 'run-1', status: 'running', latestMessage: '' })
+    const a = child('research'), b = child('review')
+    const streams = () => f.findAll(n => n.props.class === 'test-child-stream')
+    const main = f.findAll(n => n.props.class === 'assistant-panel__conversation')[0]
+    f.tabs().open(a.value, () => a.value)
+    await flush()
+    assert.equal(streams().length, 1, 'opening a child must mount its output view')
+    assert.equal(main.style.display, 'none')
+    assert.equal(streams()[0].props['data-active'], true)
+    f.tabs().open(b.value, () => b.value)
+    await flush()
+    assert.equal(streams().length, 2)
+    assert.equal(streams()[0].props['data-active'], false)
+    f.childOutput['child-research'] = 'Output received in the background'
+    a.value = { ...a.value, status: 'waiting', runId: 'run-2' }
+    await f.click('select-research')
+    assert.equal(streams()[0].text, 'Output received in the background')
+    assert.equal(streams()[0].props['data-status'], 'waiting')
+    assert.equal(streams()[0].props['data-run'], 'run-2')
+    assert.deepEqual(f.childMounted, ['child-research', 'child-review'])
+    assert.deepEqual(f.childUnmounted, [])
+    await f.click('select-main')
+    assert.notEqual(main.style.display, 'none')
+    assert.ok(streams().every(n => n.props['data-active'] === false))
+    assert.deepEqual(f.mainUnmounted, [])
+    assert.equal(f.mounted.length, 1)
+    assert.equal(f.sent.length, 1, 'tab changes must not resend the first question')
+    await f.click('select-research')
+    await f.click('close-research')
+    assert.equal(f.tabs().activeId.value, '')
+    assert.deepEqual(f.childUnmounted, ['child-research'])
+    assert.notEqual(main.style.display, 'none')
+  } finally { f.close() }
+})
+
+test('history and closing the assistant hide child views, while switching sessions releases them', async () => {
+  const f = await fixture()
+  try {
+    f.assistant.setSession('parent-session')
+    f.assistant.open()
+    await flush()
+    const task = { id: 'worker', name: 'worker', displayName: 'worker', sessionId: 'child-worker',
+      runId: 'run', status: 'running', latestMessage: '' }
+    f.tabs().open(task, () => task)
+    await flush()
+    const stream = () => f.findAll(n => n.props.class === 'test-child-stream')[0]
+    assert.ok(stream(), 'child output must exist')
+    await f.click('assistant.history')
+    assert.equal(stream().props['data-active'], false)
+    await f.click('select-worker')
+    assert.equal(stream().props['data-active'], true)
+    f.assistant.close()
+    await flush()
+    assert.equal(stream().props['data-active'], false)
+    assert.deepEqual(f.childUnmounted, [])
+    f.assistant.open()
+    await flush()
+    assert.equal(stream().props['data-active'], true)
+    f.assistant.setSession('another-parent')
+    await flush()
+    assert.equal(stream(), undefined)
+    assert.deepEqual(f.childUnmounted, ['child-worker'])
+    assert.equal(f.tabs().tabs.value.length, 0)
+  } finally { f.close() }
+})
 
 test('welcome descriptions and questions change with pages and toolbox tabs without starting a conversation', async () => {
   const f = await fixture()
@@ -574,14 +674,14 @@ test('history loads, paginates, highlights and switches the current session', as
     f.assistant.setSession('history-0')
     await flush()
     await f.click('assistant.history')
-    assert.deepEqual(f.listCalls[0], [1, 20, undefined, 'assistant'])
+    assert.deepEqual(f.listCalls[0], [1, 20, undefined, undefined, 'assistant'])
     assert.equal(f.mounted.length, 1, 'history keeps the current transcript mounted')
     assert.equal(f.findAll(n => n.props.class?.includes('is-current')).length, 1)
     assert.equal(f.findAll(n => n.text === 'assistant.untitledConversation').length, 20)
     const loadMore = f.findAll(n => n.tag === 'button' && n.props.onClick && n.props.variant === 'text')[0]
     loadMore.props.onClick()
     await flush()
-    assert.deepEqual(f.listCalls[1], [2, 20, undefined, 'assistant'])
+    assert.deepEqual(f.listCalls[1], [2, 20, undefined, undefined, 'assistant'])
     const rows = f.findAll(n => n.props.class === 'assistant-history__select')
     assert.equal(rows.length, 21)
     rows[20].props.onClick()
