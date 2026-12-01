@@ -1540,6 +1540,14 @@ func userIDFromSignedToken(tokenString string) (string, error) {
 	return userID, nil
 }
 
+// IsPlatformUserToken identifies credentials signed by this platform, including
+// expired or revoked ones. It is only a forwarding filter, not authentication:
+// callers must still use ValidateToken to authorize access to platform APIs.
+func IsPlatformUserToken(tokenString string) bool {
+	_, err := userIDFromSignedToken(tokenString)
+	return err == nil
+}
+
 // tenantIDFromClaims pulls the active tenant ID out of a parsed JWT
 // claim map. Returns fallback when the claim is missing or has an
 // unrecognised type. Extracted as a free function so it can be unit

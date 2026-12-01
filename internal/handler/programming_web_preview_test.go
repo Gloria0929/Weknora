@@ -8,11 +8,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +36,8 @@ func previewBaseFor(t *testing.T, envValue, origin, host string) (string, error)
 
 type webPreviewRecoveryManager struct {
 	sandbox.Manager
-	status int
+	status    int
+	onRequest func(*http.Request) *http.Response
 }
 
 func (m *webPreviewRecoveryManager) Resolve(context.Context, uint64, string) (sandbox.Manager, error) {
@@ -48,8 +52,77 @@ func (m *webPreviewRecoveryManager) SessionWorkspaceLayout(context.Context, stri
 func (m *webPreviewRecoveryManager) ExecShellCommandWithOptions(context.Context, string, string, sandbox.ShellExecOptions) (*sandbox.ExecuteResult, error) {
 	return &sandbox.ExecuteResult{Stdout: `{"status":"ready","port":5173,"relay_port":45678,"secret":"` + strings.Repeat("a", 64) + `"}`}, nil
 }
-func (m *webPreviewRecoveryManager) RoundTripSessionPreview(context.Context, string, string, int, *http.Request) (*http.Response, error) {
+func (m *webPreviewRecoveryManager) RoundTripSessionPreview(_ context.Context, _, _ string, _ int, request *http.Request) (*http.Response, error) {
+	if m.onRequest != nil {
+		return m.onRequest(request), nil
+	}
 	return &http.Response{StatusCode: m.status, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader("<html>project</html>"))}, nil
+}
+
+type previewAuthTokenRepo struct{ interfaces.AuthTokenRepository }
+
+func (*previewAuthTokenRepo) CreateToken(context.Context, *types.AuthToken) error { return nil }
+
+func TestWebPreviewPreservesProjectAuthAndFiltersPlatformCredentials(t *testing.T) {
+	projectToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": "project-user", "tenant_id": 1, "type": "access", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte("independent-project-signing-key"))
+	require.NoError(t, err)
+	users := service.NewUserService(nil, nil, &previewAuthTokenRepo{}, nil, nil, nil)
+	access, refresh, err := users.GenerateTokens(t.Context(), &types.User{ID: "platform-user", TenantID: 1})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		auth []string
+		want string
+	}{
+		{"project bearer", []string{"Bearer " + projectToken}, "Bearer " + projectToken},
+		{"project basic", []string{"Basic cHJvamVjdDp0ZXN0"}, "Basic cHJvamVjdDp0ZXN0"},
+		{"opaque bearer", []string{"Bearer project-session-token"}, "Bearer project-session-token"},
+		{"combined credentials", []string{"Basic cHJvamVjdDp0ZXN0, Bearer " + access}, ""},
+		{"platform access", []string{"Bearer " + access}, ""},
+		{"platform refresh", []string{"bearer " + refresh}, ""},
+		{"platform token in second header", []string{"Bearer " + projectToken, "Bearer " + access}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &webPreviewRecoveryManager{status: 200}
+			m.onRequest = func(request *http.Request) *http.Response {
+				require.True(t, request.Header.Get("Authorization") == tc.want, "only the project's authentication may reach its backend")
+				for _, name := range []string{"X-API-Key", "X-Tenant-ID", "X-Embed-Session", "X-External-User-Token", sandbox.InboundTokenHeader} {
+					require.Empty(t, request.Header.Get(name), "platform header %s leaked", name)
+				}
+				require.Equal(t, strings.Repeat("a", 64), request.Header.Get("X-WeKnora-Preview-Relay"))
+				status := http.StatusUnauthorized
+				if request.Header.Get("Authorization") != "" {
+					status = http.StatusOK
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody}
+			}
+			h := NewProgrammingHandler(programmingGitSession{}, service.NewPinnedSessionSandbox(programmingGitPin{}, m, nil, nil))
+			router := gin.New()
+			router.Use(h.WebPreviewMiddleware(nil))
+			token := strings.Repeat("b", 32)
+			host := "wkpreview-" + token + ".localhost:8080"
+			require.NoError(t, h.previewLeases.put(t.Context(), token, previewLease{UserID: "user", TenantID: 1, SessionID: "git-test", SandboxID: "preview-sandbox", Port: 5173, RelayPort: 45678, Secret: strings.Repeat("a", 64), Host: host, AppOrigin: "http://localhost:5173"}))
+			request := httptest.NewRequest("GET", "http://"+host+"/api/auth/me", nil)
+			for _, value := range tc.auth {
+				request.Header.Add("Authorization", value)
+			}
+			for _, name := range []string{"X-API-Key", "X-Tenant-ID", "X-Embed-Session", "X-External-User-Token", sandbox.InboundTokenHeader} {
+				request.Header.Set(name, "platform-credential")
+			}
+			request.Header.Set("X-WeKnora-Preview-Relay", "untrusted-client-value")
+			ctx, cancel := context.WithCancel(request.Context())
+			defer cancel()
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request.WithContext(ctx))
+			if tc.want == "" {
+				require.Equal(t, http.StatusUnauthorized, response.Code)
+			} else {
+				require.Equal(t, http.StatusOK, response.Code)
+			}
+		})
+	}
 }
 
 func TestWebPreviewRenewsIframeURLAfterUpstreamGatewayFailure(t *testing.T) {

@@ -150,8 +150,11 @@ func (h *ProgrammingHandler) WebPreviewMiddleware(client *redis.Client) gin.Hand
 				p.Out.URL.Scheme = "http"
 				p.Out.URL.Host = "localhost"
 				p.Out.Host = "localhost"
-				for _, name := range []string{"Authorization", "X-API-Key", "X-Tenant-ID", "X-Embed-Session", "X-External-User-Token", sandbox.InboundTokenHeader} {
+				for _, name := range []string{"X-API-Key", "X-Tenant-ID", "X-Embed-Session", "X-External-User-Token", sandbox.InboundTokenHeader} {
 					p.Out.Header.Del(name)
+				}
+				if !isProjectPreviewAuthorization(p.Out.Header.Values("Authorization")) {
+					p.Out.Header.Del("Authorization")
 				}
 				p.Out.Header.Set("X-WeKnora-Preview-Relay", lease.Secret)
 				// Project websocket Origin checks should see the project listener.
@@ -206,6 +209,26 @@ func (h *ProgrammingHandler) WebPreviewMiddleware(client *redis.Client) gin.Hand
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
 		proxy.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
+	}
+}
+
+// Accept a single project credential. A preview runs project-controlled code,
+// so platform credentials and ambiguous Authorization headers must stay out.
+func isProjectPreviewAuthorization(values []string) bool {
+	if len(values) != 1 {
+		return false
+	}
+	parts := strings.Fields(values[0])
+	if len(parts) != 2 || strings.Contains(parts[1], ",") {
+		return false
+	}
+	switch {
+	case strings.EqualFold(parts[0], "Basic"):
+		return true
+	case strings.EqualFold(parts[0], "Bearer"):
+		return !service.IsPlatformUserToken(parts[1])
+	default:
+		return false
 	}
 }
 
