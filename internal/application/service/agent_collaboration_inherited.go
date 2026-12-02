@@ -118,6 +118,7 @@ func (s *sessionService) restoreInheritedConfig(
 ) (*types.AgentConfig, error) {
 	snapshot := saved.Inherited
 	cfg := snapshot.Config
+	cfg.CodeAuditMode = saved.Agent.IsBuiltin && saved.Agent.ID == types.BuiltinCodeAuditorID
 	cfg.SearchTargets = snapshot.SearchTargets
 	cfg.SandboxConfigID = snapshot.SandboxConfigID
 	cfg.OperationsAgentID = snapshot.OperationsAgentID

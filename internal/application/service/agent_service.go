@@ -11,6 +11,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/agent"
 	"github.com/Tencent/WeKnora/internal/agent/approval"
+	"github.com/Tencent/WeKnora/internal/agent/collaboration"
 	"github.com/Tencent/WeKnora/internal/agent/hostreview"
 	"github.com/Tencent/WeKnora/internal/agent/operations"
 	"github.com/Tencent/WeKnora/internal/agent/skills"
@@ -482,6 +483,9 @@ func (s *agentService) CreateAgentEngine(
 	toolRegistry.BindSession(sessionID)
 	engine.SetWorkspaceLayout(s.lookupSessionWorkspaceLayout(ctx, sessionID, config))
 	engine.SetDesktopEnabled(s.lookupSessionDesktopEnabled(ctx, sessionID, config))
+	if err := s.configureCodeAuditScope(ctx, engine, toolRegistry, config); err != nil {
+		return nil, err
+	}
 
 	return engine, nil
 }
@@ -758,6 +762,11 @@ func (s *agentService) registerSandboxFileTools(
 	config *types.AgentConfig,
 	hostApprovals tools.HostApprovals,
 ) {
+	if config != nil && config.CodeAuditMode {
+		if binding := collaboration.FromContext(ctx); binding != nil && binding.Child != nil {
+			return // configureCodeAuditScope binds only the parent's read-only project.
+		}
+	}
 	if config != nil && config.SkillInstallMode() {
 		logger.Infof(ctx, "Skipping session file tools in skill install mode")
 		s.registerSkillFileTools(ctx, toolRegistry, sessionID, config)
@@ -865,7 +874,7 @@ func (s *agentService) registerSandboxShellIfAllowed(
 	config *types.AgentConfig,
 	hostApprovals tools.HostApprovals,
 ) {
-	if config == nil {
+	if config == nil || config.CodeAuditMode {
 		return
 	}
 	sandboxMgr, err := s.resolveWorkspaceSandbox(ctx, sessionID, config)

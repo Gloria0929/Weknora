@@ -302,7 +302,28 @@ func (s *AgentCollaboration) attach(
 			if strings.TrimSpace(id) == "" {
 				return inheritedChildSnapshot(ctx, cfg, registry.ListTools())
 			}
-			return s.resolveDelegated(ctx, id, cfg.AssistantAccess, cfg.OperationsAgentID != "")
+			snapshot, err := s.resolveDelegated(ctx, id, cfg.AssistantAccess, cfg.OperationsAgentID != "")
+			if err != nil || id != types.BuiltinCodeAuditorID {
+				return snapshot, err
+			}
+			var saved delegatedConfig
+			if err := json.Unmarshal([]byte(snapshot), &saved); err != nil {
+				return "", err
+			}
+			// Review the same environment/model by default, while retaining the
+			// auditor's own instructions and enforced read-only tool scope.
+			saved.Agent.Config.SandboxConfigID = cfg.SandboxConfigID
+			if source, ok := ctx.Value(childSourceKey{}).(childSource); ok {
+				if source.SandboxConfigID != "" {
+					saved.Agent.Config.SandboxConfigID = source.SandboxConfigID
+				}
+				if saved.Agent.Config.ModelID == "" {
+					saved.Agent.Config.ModelID = source.ModelID
+				}
+			}
+			saved.Access = types.AssistantAccessReadOnly
+			data, err := json.Marshal(saved)
+			return string(data), err
 		}) {
 		registry.RegisterTool(tool)
 	}

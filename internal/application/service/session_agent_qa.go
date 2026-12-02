@@ -525,17 +525,18 @@ func (s *sessionService) buildAgentConfig(
 	}
 	customAgent := req.CustomAgent
 	agentConfig := &types.AgentConfig{
-		MaxIterations:               customAgent.Config.MaxIterations,
-		Temperature:                 customAgent.Config.Temperature,
-		WebSearchEnabled:            customAgent.Config.WebSearchEnabled && req.WebSearchEnabled,
-		LocalBrowserEnabled:         req.LocalBrowserEnabled,
-		WebSearchMaxResults:         customAgent.Config.WebSearchMaxResults,
-		WebSearchProviderID:         customAgent.Config.WebSearchProviderID,
-		MultiTurnEnabled:            customAgent.Config.MultiTurnEnabled,
-		MemoryEnabled:               customAgent.Config.MemoryEnabled,
-		MCPSelectionMode:            customAgent.Config.MCPSelectionMode,
-		MCPServices:                 customAgent.Config.MCPServices,
-		MCPAuthWaitTimeout:          customAgent.Config.MCPAuthWaitTimeout,
+		CodeAuditMode:                 customAgent.IsBuiltin && customAgent.ID == types.BuiltinCodeAuditorID,
+		MaxIterations:                 customAgent.Config.MaxIterations,
+		Temperature:                   customAgent.Config.Temperature,
+		WebSearchEnabled:              customAgent.Config.WebSearchEnabled && req.WebSearchEnabled,
+		LocalBrowserEnabled:           req.LocalBrowserEnabled,
+		WebSearchMaxResults:           customAgent.Config.WebSearchMaxResults,
+		WebSearchProviderID:           customAgent.Config.WebSearchProviderID,
+		MultiTurnEnabled:              customAgent.Config.MultiTurnEnabled,
+		MemoryEnabled:                 customAgent.Config.MemoryEnabled,
+		MCPSelectionMode:              customAgent.Config.MCPSelectionMode,
+		MCPServices:                   customAgent.Config.MCPServices,
+		MCPAuthWaitTimeout:            customAgent.Config.MCPAuthWaitTimeout,
 		AttachmentParseWaitTimeoutSec: customAgent.Config.AttachmentParseWaitTimeoutSec,
 		Thinking:                      customAgent.Config.Thinking,
 		ReasoningEffort:               customAgent.Config.ReasoningEffort,
@@ -554,6 +555,11 @@ func (s *sessionService) buildAgentConfig(
 		ParallelToolCalls: true,
 	}
 	applyRequestReasoningEffort(req.ReasoningEffort, &agentConfig.Thinking, &agentConfig.ReasoningEffort)
+	if agentConfig.CodeAuditMode {
+		agentConfig.LocalBrowserEnabled = false
+		agentConfig.MCPSelectionMode = "none"
+		agentConfig.MCPServices = nil
+	}
 	// An unset MCP mode means "all" at runtime, but the share scope and the
 	// agent UI both present it as none. A shared run must not hand receivers
 	// every MCP service (with the owner's credentials) that its owner believes
@@ -584,9 +590,9 @@ func (s *sessionService) buildAgentConfig(
 		skillConfigID, tenantSkills = hostSkillsForRun(ctx, s.tenantSkillRepo, s.hostSkillTree, sandboxTenantID)
 	} else {
 		skillConfigID, tenantSkills = skillsForRun(
-		ctx, s.sandboxPinner, s.sandboxConfigRepo, s.tenantSkillRepo,
-		sandboxTenantID, req.Session.ID, agentConfig.SandboxConfigID,
-	)
+			ctx, s.sandboxPinner, s.sandboxConfigRepo, s.tenantSkillRepo,
+			sandboxTenantID, req.Session.ID, agentConfig.SandboxConfigID,
+		)
 	}
 	agentConfig.TenantSkills = tenantSkills
 	if len(tenantSkills) > 0 {
@@ -619,7 +625,7 @@ func (s *sessionService) buildAgentConfig(
 		agentConfig.UseCustomSystemPrompt = true
 		agentConfig.SystemPrompt = systemPrompt
 	}
-	if req.Session.Mode == types.WorkModeCoding {
+	if req.Session.Mode == types.WorkModeCoding && !agentConfig.CodeAuditMode {
 		agentConfig.CodingMode = true
 		if !slices.Contains(agentConfig.AllowedTools, tools.ToolTodoWrite) {
 			agentConfig.AllowedTools = append(agentConfig.AllowedTools, tools.ToolTodoWrite)

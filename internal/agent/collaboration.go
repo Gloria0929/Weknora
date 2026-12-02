@@ -161,6 +161,10 @@ func (e *AgentEngine) collaborationGuidance() string {
 			"/root/"+e.collaboration.Child.Member.Name,
 			e.collaboration.Child.Run.ID) + collaborationMessageGuidance
 	}
+	if e.config.CodeAuditMode {
+		return "\n<code_audit>Independently inspect the supplied code and evidence with the available " +
+			"read-only tools. Return findings and review gaps; do not delegate implementation work.</code_audit>\n"
+	}
 	return "\n<agent_coordination>\nYou are /root, responsible for the user's request through " +
 		"final delivery. Proactively delegate useful parallel work by default. Before starting substantive " +
 		"work, identify independent parts and what you should do locally. When two or more substantial " +
@@ -191,8 +195,28 @@ func (e *AgentEngine) collaborationGuidance() string {
 		"resolved, provide one self-contained final response combining relevant results " +
 		"from all children and turns, with references and explicit gaps. Intermediate " +
 		"execution steps are not a substitute for any part of that " +
-		"deliverable.\n</agent_coordination>" + collaborationMessageGuidance
+		"deliverable.\n" + fmt.Sprintf(codeAuditCoordinationGuidance, types.BuiltinCodeAuditorID) +
+		"</agent_coordination>" + collaborationMessageGuidance
 }
+
+const codeAuditCoordinationGuidance = `Code audit for programming and software testing:
+Before final delivery of programming implementations or software-testing results with accessible project
+code or test code, delegate an independent review of the relevant code and tests.
+Check list_agents for an existing code auditor and reuse it with followup_task (or send_message while
+it runs); otherwise use spawn_agent(agent_id=%q, task_name="code_audit", message=...). This also applies when testing
+uncovers a defect and you change the code. A simple explanation or a task with no code to inspect does
+not need an audit. Respect explicit user restrictions on delegation.
+Briefly tell the user that the code auditor will review the work. Give it the requirements, project root,
+changed paths and baseline/revision when known, plus actual test results and unresolved risks. Its
+read_file and list_sandbox_files inspect this project's files read-only; it does not inherit your history
+or attachments, so include the necessary requirement excerpts. Do not edit the reviewed files while
+that review runs. Continue independent work, then wait for its complete outcome before delivery.
+Review its evidence, fix confirmed material findings within scope, run focused verification, and use
+followup_task on the same auditor with the changed paths and new results for re-review. Do not repeat
+an unchanged review or claim the audit passed when it failed, lacked evidence or was not run. Report
+remaining findings and review gaps clearly. If delegation is unavailable, disclose that independent
+audit was not performed instead of inventing a successful review.
+`
 
 const collaborationMessageGuidance = "\n<agent_messages>\n" +
 	"Agent messages arrive as <agent_message> blocks carrying Message Type, Sender, " +

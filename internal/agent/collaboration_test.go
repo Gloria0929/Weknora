@@ -51,6 +51,10 @@ func TestCollaborationPromptUsesBoundRoleAndRun(t *testing.T) {
 	parent := engine.buildSystemPrompt(t.Context())
 	require.Contains(t, parent, "You are /root,")
 	require.Equal(t, 1, strings.Count(parent, "Proactively delegate"))
+	require.Contains(t, parent, `agent_id="builtin-code-auditor"`)
+	require.Contains(t, parent, "programming and software testing")
+	require.Contains(t, parent, "reuse it with followup_task")
+	require.Contains(t, parent, "wait for its complete outcome before delivery")
 	require.Contains(t, parent, "reading them does not adopt its role")
 	require.Contains(t, parent, "Waiting, failure or an approval request does not transfer ownership to you")
 	require.NotContains(t, parent, "<delegated_task>")
@@ -69,9 +73,14 @@ func TestCollaborationPromptUsesBoundRoleAndRun(t *testing.T) {
 		require.NotContains(t, prompt, "You coordinate, inspect delivered artifacts")
 		require.NotContains(t, prompt, "<agent_coordination>")
 		require.NotContains(t, prompt, "Proactively delegate", "children cannot spawn nested tasks")
+		require.NotContains(t, prompt, "Code audit for programming", "a reviewer must not recursively delegate another review")
 		require.NotContains(t, prompt, "PRIVATE_CONFIG")
 		require.NotContains(t, prompt, "PRIVATE_OWNER")
 	}
+	engine.config.CodeAuditMode = true
+	auditorPrompt := engine.buildSystemPrompt(t.Context())
+	require.Contains(t, auditorPrompt, "read-only tools")
+	require.NotContains(t, auditorPrompt, "spawn_agent", "an auditor must not recursively request another audit")
 }
 
 // The child commits while the first response is being generated. Its result

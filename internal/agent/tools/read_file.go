@@ -61,6 +61,14 @@ func (t *ReadFileTool) WithSkills(manager *skills.Manager, shell bool) *ReadFile
 	return t
 }
 
+// WithWorkspace changes only the filesystem source; attachment, artifact and
+// skill readers keep their existing scopes.
+func (t *ReadFileTool) WithWorkspace(source SandboxFileSource) *ReadFileTool {
+	t.workspace = &workspaceFileReader{source: source}
+	t.updateDescription()
+	return t
+}
+
 // BindSession records the session so Description() and Parameters() advertise
 // that session's workspace instead of the remote /workspace copy.
 func (t *ReadFileTool) BindSession(id string) {

@@ -333,6 +333,40 @@ builtin_agents:
       rerank_threshold: 0.3
 
 
+  - id: "builtin-code-auditor"
+    avatar: "🔎"
+    is_builtin: true
+    i18n:
+      default:
+        name: "Code Auditor"
+        description: "Independently reviews code, security risks, regressions and test coverage with read-only access"
+      zh-CN:
+        name: "代码审计"
+        description: "独立只读审查编程与测试产出，检查逻辑缺陷、安全风险、回归问题和测试覆盖"
+      zh-TW:
+        name: "程式碼審計"
+        description: "獨立審查程式開發與測試產出，檢查邏輯缺陷、安全風險、迴歸問題及測試覆蓋"
+      ja-JP:
+        name: "コード監査"
+        description: "コードの不具合、セキュリティ、回帰とテストの網羅性を独立してレビュー"
+      ko-KR:
+        name: "코드 감사"
+        description: "코드 결함, 보안 위험, 회귀 문제와 테스트 범위를 독립적으로 검토"
+    config:
+      agent_mode: "smart-reasoning"
+      agent_type: "custom"
+      system_prompt_id: "code_auditor"
+      temperature: 0.2
+      max_completion_tokens: 0
+      max_iterations: -1
+      kb_selection_mode: "none"
+      allowed_tools:
+        - "thinking"
+      mcp_selection_mode: "none"
+      skills_selection_mode: "all"
+      web_search_enabled: false
+      multi_turn_enabled: true
+
   - id: "builtin-weknora-assistant"
     avatar: "🧭"
     is_builtin: true

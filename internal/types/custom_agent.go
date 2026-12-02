@@ -32,6 +32,8 @@ const (
 	BuiltinSkillInstallerID = "builtin-skill-installer"
 	// BuiltinCodingAssistantID is the ID for the built-in coding assistant agent
 	BuiltinCodingAssistantID = "builtin-coding-assistant"
+	// BuiltinCodeAuditorID independently reviews programming and testing work.
+	BuiltinCodeAuditorID = "builtin-code-auditor"
 	// BuiltinWeKnoraAssistantID is the built-in assistant that manages
 	// WeKnora itself (documents, parsing, Wiki health) for the signed-in user.
 	BuiltinWeKnoraAssistantID = "builtin-weknora-assistant"
@@ -727,6 +729,7 @@ var builtinAgentIDsOrdered = []string{
 	BuiltinKnowledgeGraphExpertID,
 	BuiltinDocumentAssistantID,
 	BuiltinCodingAssistantID,
+	BuiltinCodeAuditorID,
 }
 
 // GetBuiltinAgentIDs returns all built-in agent IDs in fixed order
