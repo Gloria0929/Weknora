@@ -2,10 +2,15 @@ package service
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestResolvePerRequestMCPScope_SelectedIntersection(t *testing.T) {
@@ -127,4 +132,58 @@ func TestConfigureSkillsFromAgentDoesNotLoadHostPreloadedDir(t *testing.T) {
 	assert.Equal(t, "cfg-1", cfg.SandboxConfigID)
 	assert.Empty(t, cfg.SkillDirs,
 		"a host skill directory is not what the sandbox image carries")
+}
+
+// The unified workspace activates smart reasoning for code/build tasks, not
+// the legacy coding assistant. Exercise both YAML defaults and persisted rows
+// through the same normalization and runtime skill gate used on requests.
+func TestWorkspaceAgentsOfferSkillsWithoutMentions(t *testing.T) {
+	data, err := os.ReadFile("../../../config/builtin_agents.yaml")
+	require.NoError(t, err)
+	var file struct {
+		Agents []types.BuiltinAgentEntry `yaml:"builtin_agents"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &file))
+	defaults := make(map[string]types.CustomAgentConfig)
+	for _, entry := range file.Agents {
+		defaults[entry.ID] = entry.Config
+	}
+	for _, id := range []string{types.BuiltinSmartReasoningID, types.BuiltinCodingAssistantID} {
+		for _, persisted := range []bool{false, true} {
+			t.Run(id+"/persisted="+strconv.FormatBool(persisted), func(t *testing.T) {
+				config, ok := defaults[id]
+				require.True(t, ok)
+				if persisted {
+					// Older saved agents predate the skill selection default.
+					config.SkillsSelectionMode = ""
+				}
+				agent := &types.CustomAgent{ID: id, Config: config}
+				agent.EnsureDefaults()
+				cfg := &types.AgentConfig{}
+				(&sessionService{}).configureSkillsFromAgent(context.Background(), cfg, agent)
+				applyPerRequestSkillScope(context.Background(), cfg, agent.Config.SkillsSelectionMode, nil)
+				require.True(t, cfg.SkillsEnabled, "workspace skills must be available without @mentions")
+				require.Empty(t, cfg.AllowedSkills)
+				require.Empty(t, cfg.PinnedSkillNames)
+				cfg.SandboxConfigID = "cfg-remote"
+				cfg.TenantSkills = []*types.TenantSkillEntity{{
+					ID: "sk-1", TenantID: 7, SandboxConfigID: "cfg-remote",
+					Name: "frontend-design", Description: "Build frontend interfaces",
+					Status: types.SkillStatusReady, Enabled: true,
+				}}
+				model := &fakeAgentChatModel{}
+				svc := &agentService{sandboxResolver: stubSandboxResolver{mgr: &capableManager{
+					typ: sandbox.SandboxTypeCube, shell: &stubShellExecutor{}, files: stubSessionFileStore{},
+				}}}
+				ctx := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(7))
+				engine, err := svc.CreateAgentEngine(ctx, cfg, model, nil, nil, "session", "message")
+				require.NoError(t, err)
+				_, err = engine.Execute(ctx, "session", "message", "Build a frontend interface", nil)
+				require.NoError(t, err)
+				require.Contains(t, model.lastToolNames, "read_file")
+				require.Contains(t, model.lastSystemPrompt, "skill://frontend-design/SKILL.md")
+				require.Contains(t, model.lastSystemPrompt, "Do not wait for the user to select or @mention a matching skill")
+			})
+		}
+	}
 }

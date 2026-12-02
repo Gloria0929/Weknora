@@ -396,6 +396,8 @@ func TestBuildMustUseBlock_MCPAndSkills(t *testing.T) {
 	assert.Contains(t, block, "@ChemDB")
 	assert.Contains(t, block, `Must call read_file(path="skill://data-analysis/SKILL.md")`)
 	assert.Contains(t, block, `@Skill "data-analysis"`)
+	assert.Contains(t, block, "also apply other matching available skills")
+	assert.Contains(t, block, "unless the user explicitly restricts the task to the selected skill")
 }
 
 func TestBuildMustUseBlock_MCPToolPrefixOnly(t *testing.T) {

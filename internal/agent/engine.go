@@ -967,6 +967,16 @@ func (e *AgentEngine) runReActIteration(
 	e.lastSentMsgCount = len(*messagesPtr)
 	runtimeNotice := guards.pendingRuntimeNotice
 	guards.pendingRuntimeNotice = ""
+	skillNotice := ""
+	if len(tools) > 0 {
+		skillNotice = e.skillWorkflowNotice(ctx, state)
+		if skillNotice != "" {
+			if runtimeNotice != "" {
+				runtimeNotice += "\n"
+			}
+			runtimeNotice += skillNotice
+		}
+	}
 	resp, err := e.callLLMWithRetry(ctx, messagesPtr, tools, state, query, state.CurrentRound, sessionID, runtimeNotice)
 	if err != nil {
 		retErr = err
@@ -1363,7 +1373,7 @@ func (e *AgentEngine) runReActIteration(
 	// handler and the client keep text before a page button; retract it the
 	// same way.
 	progress := agenttools.StripThinkBlocks(response.Content)
-	if (buttonsRan || e.collaboration != nil && e.collaboration.Child == nil) && strings.TrimSpace(progress) != "" {
+	if (skillNotice != "" || buttonsRan || e.collaboration != nil && e.collaboration.Child == nil) && strings.TrimSpace(progress) != "" {
 		step.Progress = progress
 		progressID := response.AnswerEventID
 		if progressID == "" {

@@ -106,3 +106,33 @@ func TestEnsureDefaults_CitationsDefaultEnabledAndPreserveFalse(t *testing.T) {
 		t.Fatal("EnsureDefaults must preserve explicit citation_enabled=false")
 	}
 }
+
+func TestEnsureDefaults_WorkspaceSkillScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, mode, want string
+		selected             []string
+	}{
+		{name: "legacy reasoning", id: BuiltinSmartReasoningID, want: "all"},
+		{name: "legacy coding", id: BuiltinCodingAssistantID, want: "all"},
+		{name: "legacy whitelist", id: BuiltinSmartReasoningID, selected: []string{"review"}, want: "selected"},
+		{name: "disabled reasoning", id: BuiltinSmartReasoningID, mode: "none", want: "none"},
+		{name: "disabled coding", id: BuiltinCodingAssistantID, mode: "none", want: "none"},
+		{name: "selected", id: BuiltinSmartReasoningID, mode: "selected", selected: []string{"review"}, want: "selected"},
+		{name: "selected empty", id: BuiltinCodingAssistantID, mode: "selected", want: "selected"},
+		{name: "custom", id: "custom", want: ""},
+		{name: "quick answer", id: BuiltinQuickAnswerID, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := &CustomAgent{ID: tc.id, Config: CustomAgentConfig{
+				SkillsSelectionMode: tc.mode, SelectedSkills: tc.selected,
+			}}
+			agent.EnsureDefaults()
+			if agent.Config.SkillsSelectionMode != tc.want {
+				t.Fatalf("skill scope = %q, want %q", agent.Config.SkillsSelectionMode, tc.want)
+			}
+			if len(agent.Config.SelectedSkills) != len(tc.selected) {
+				t.Fatal("normalization must preserve the selected skills")
+			}
+		})
+	}
+}

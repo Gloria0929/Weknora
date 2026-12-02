@@ -869,7 +869,9 @@ func buildMustUseBlock(mcpServices []*PinnedMCPServiceInfo, skills []*PinnedSkil
 		}
 		name := sanitizeMustUseField(skill.Name)
 		lines = append(lines, fmt.Sprintf(
-			"Must call read_file(path=%q) for @Skill %q before answering.",
+			"Must call read_file(path=%q) for @Skill %q before answering. "+
+				"This selection is not an exclusive skill list: also apply other matching available skills "+
+				"unless the user explicitly restricts the task to the selected skill.",
 			"skill://"+name+"/SKILL.md", name,
 		))
 	}

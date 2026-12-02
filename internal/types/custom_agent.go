@@ -582,6 +582,16 @@ func (a *CustomAgent) EnsureDefaults() {
 	if a == nil {
 		return
 	}
+	// Built-in workspace agents may have been saved before skills were
+	// enabled by default. Normalize only an absent scope; explicit none or
+	// selected settings (including an empty selection) remain authoritative.
+	if (a.ID == BuiltinSmartReasoningID || a.ID == BuiltinCodingAssistantID) &&
+		a.Config.SkillsSelectionMode == "" {
+		a.Config.SkillsSelectionMode = "all"
+		if len(a.Config.SelectedSkills) > 0 {
+			a.Config.SkillsSelectionMode = "selected"
+		}
+	}
 	if a.Config.QuestionSuggestions == nil {
 		a.Config.QuestionSuggestions = &QuestionSuggestionConfig{
 			Starters: StarterSuggestionConfig{

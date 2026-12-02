@@ -74,6 +74,9 @@ builtin_agents:
       max_iterations: 50
       kb_selection_mode: "all"
       retrieve_kb_only_when_mentioned: false
+      # The unified workspace uses this agent for code/build/test tasks.
+      # Offer installed skills so it can choose the relevant workflow itself.
+      skills_selection_mode: "all"
       allowed_tools:
         - "search_knowledge"
         - "read_document"
